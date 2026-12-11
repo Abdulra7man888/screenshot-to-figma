@@ -112,6 +112,7 @@ def create_app(
     @app.post(
         "/v1/jobs",
         response_model=JobCreateResponse,
+        response_model_exclude_none=True,
         status_code=status.HTTP_202_ACCEPTED,
     )
     async def create_job(
@@ -191,7 +192,11 @@ def create_app(
             result=None,
         )
 
-    @app.get("/v1/jobs/{job_id}", response_model=JobStatusResponse)
+    @app.get(
+        "/v1/jobs/{job_id}",
+        response_model=JobStatusResponse,
+        response_model_exclude_none=True,
+    )
     async def get_job_status(job_id: str) -> JobStatusResponse:
         job_queue = _get_queue()
         record = await job_queue.get_job(job_id)
@@ -214,7 +219,9 @@ def create_app(
 
         try:
             async for event in job_queue.subscribe(job_id):
-                await websocket.send_json(event.model_dump(mode="json"))
+                await websocket.send_json(
+                    event.model_dump(mode="json", exclude_none=True)
+                )
                 if event.status in TERMINAL_STATUSES:
                     break
         except WebSocketDisconnect:
