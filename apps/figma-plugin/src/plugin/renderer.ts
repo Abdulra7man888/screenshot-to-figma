@@ -461,9 +461,32 @@ function createImageNode(
   return rect;
 }
 
+function createVectorPlaceholder(node: IRVectorNode): FrameNode {
+  const placeholder = figma.createFrame();
+  applyCommonGeometry(placeholder, node);
+  placeholder.resize(
+    Math.max(1, node.bounds.width || 24),
+    Math.max(1, node.bounds.height || 24)
+  );
+  placeholder.cornerRadius = 4;
+  placeholder.fills = [{ type: "SOLID", color: { r: 0.94, g: 0.95, b: 0.97 } }];
+  placeholder.strokes = [
+    { type: "SOLID", color: { r: 0.79, g: 0.83, b: 0.88 } },
+  ];
+  placeholder.strokeWeight = 1;
+  placeholder.strokeAlign = "INSIDE";
+  return placeholder;
+}
+
 function createVectorNode(node: IRVectorNode): FrameNode {
   const svgMarkup = buildSvgMarkup(node);
-  const vectorFrame = figma.createNodeFromSvg(svgMarkup);
+  let vectorFrame: FrameNode;
+  try {
+    vectorFrame = figma.createNodeFromSvg(svgMarkup);
+  } catch {
+    vectorFrame = createVectorPlaceholder(node);
+  }
+
   applyCommonGeometry(vectorFrame, node);
 
   if (node.bounds.width > 0 && node.bounds.height > 0) {
@@ -524,86 +547,97 @@ export async function renderDesignDocument(
   const images = payload.images ?? {};
   const imageHashCache = new Map<string, string>();
 
-  postMessage({ type: "PROGRESS", percent: 10, stage: "Preloading fonts..." });
-  const uniqueFonts = collectUniqueFonts(doc.root);
-  const fontMap = await preloadFonts(
-    uniqueFonts,
-    (font) => figma.loadFontAsync(font),
-    6
-  );
+  try {
+    postMessage({ type: "PROGRESS", percent: 10, stage: "Preloading fonts..." });
+    const uniqueFonts = collectUniqueFonts(doc.root);
+    const fontMap = await preloadFonts(
+      uniqueFonts,
+      (font) => figma.loadFontAsync(font),
+      6
+    );
 
-  postMessage({
-    type: "PROGRESS",
-    percent: 20,
-    stage: "Preparing canvas & reference layer...",
-  });
+    postMessage({
+      type: "PROGRESS",
+      percent: 20,
+      stage: "Preparing canvas & reference layer...",
+    });
 
-  if (payload.referenceImage && payload.referenceImage.length > 0) {
-    placeReferenceLayer(payload.referenceImage, doc);
-  }
-
-  const tasks = flattenTree(doc.root);
-  const frameRegistry = new Map<string, FrameNode>();
-  let rootFrame: FrameNode | null = null;
-
-  await processInChunks(
-    tasks,
-    (task) => {
-      const parentFrame = task.parentId
-        ? (frameRegistry.get(task.parentId) ?? null)
-        : null;
-
-      let created: SceneNode;
-      if (task.node.type === "FRAME") {
-        const frame = createFrameNode(
-          task.node,
-          task.isRoot,
-          doc,
-          images,
-          imageHashCache
-        );
-        frameRegistry.set(task.node.id, frame);
-        if (task.isRoot) {
-          rootFrame = frame;
-        }
-        created = frame;
-      } else if (task.node.type === "TEXT") {
-        created = createTextNode(task.node, fontMap, images, imageHashCache);
-      } else if (task.node.type === "IMAGE") {
-        created = createImageNode(task.node, images, imageHashCache);
-      } else {
-        created = createVectorNode(task.node);
-      }
-
-      if (parentFrame) {
-        parentFrame.appendChild(created);
-        applyChildLayoutProps(created, task.node, parentFrame);
-      } else {
-        figma.currentPage.appendChild(created);
-      }
-    },
-    {
-      chunkSize: DEFAULT_CHUNK_SIZE,
-      onProgress: (processed, total, chunkPercent) => {
-        const overall = 20 + Math.round((chunkPercent / 100) * 78);
-        postMessage({
-          type: "PROGRESS",
-          percent: Math.min(98, overall),
-          stage: `Rendering nodes (${processed}/${total})...`,
-        });
-      },
+    if (payload.referenceImage && payload.referenceImage.length > 0) {
+      placeReferenceLayer(payload.referenceImage, doc);
     }
-  );
 
-  if (rootFrame) {
-    figma.currentPage.selection = [rootFrame];
-    figma.viewport.scrollAndZoomIntoView([rootFrame]);
+    const tasks = flattenTree(doc.root);
+    const frameRegistry = new Map<string, FrameNode>();
+    let rootFrame: FrameNode | null = null;
+
+    await processInChunks(
+      tasks,
+      (task) => {
+        const parentFrame = task.parentId
+          ? (frameRegistry.get(task.parentId) ?? null)
+          : null;
+
+        let created: SceneNode;
+        if (task.node.type === "FRAME") {
+          const frame = createFrameNode(
+            task.node,
+            task.isRoot,
+            doc,
+            images,
+            imageHashCache
+          );
+          frameRegistry.set(task.node.id, frame);
+          if (task.isRoot) {
+            rootFrame = frame;
+          }
+          created = frame;
+        } else if (task.node.type === "TEXT") {
+          created = createTextNode(task.node, fontMap, images, imageHashCache);
+        } else if (task.node.type === "IMAGE") {
+          created = createImageNode(task.node, images, imageHashCache);
+        } else {
+          created = createVectorNode(task.node);
+        }
+
+        if (parentFrame) {
+          parentFrame.appendChild(created);
+          applyChildLayoutProps(created, task.node, parentFrame);
+        } else {
+          figma.currentPage.appendChild(created);
+        }
+      },
+      {
+        chunkSize: DEFAULT_CHUNK_SIZE,
+        onProgress: (processed, total, chunkPercent) => {
+          const overall = 20 + Math.round((chunkPercent / 100) * 78);
+          postMessage({
+            type: "PROGRESS",
+            percent: Math.min(98, overall),
+            stage: `Rendering nodes (${processed}/${total})...`,
+          });
+        },
+      }
+    );
+
+    if (rootFrame) {
+      figma.currentPage.selection = [rootFrame];
+      figma.viewport.scrollAndZoomIntoView([rootFrame]);
+    }
+
+    postMessage({ type: "PROGRESS", percent: 100, stage: "Done" });
+    postMessage({
+      type: "COMPLETE",
+      nodeCount: tasks.length,
+      durationMs: Date.now() - startedAt,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Unexpected Figma rendering error";
+    postMessage({
+      type: "ERROR",
+      message: `Failed to render design: ${message}`,
+    });
   }
-
-  postMessage({ type: "PROGRESS", percent: 100, stage: "Done" });
-  postMessage({
-    type: "COMPLETE",
-    nodeCount: tasks.length,
-    durationMs: Date.now() - startedAt,
-  });
 }
