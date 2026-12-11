@@ -254,8 +254,11 @@ export type TextAutoResize = z.infer<typeof TextAutoResizeSchema>;
 export const LineHeightSchema = z.union([
   z.number().positive(),
   z.object({
+    unit: z.literal("AUTO"),
+  }),
+  z.object({
     value: z.number().positive(),
-    unit: z.enum(["PIXELS", "PERCENT", "AUTO"]),
+    unit: z.enum(["PIXELS", "PERCENT"]),
   }),
 ]);
 export type LineHeight = z.infer<typeof LineHeightSchema>;
@@ -287,13 +290,26 @@ export const ImageNodeSchema = BaseNodeSchema.extend({
 });
 export type ImageNode = z.infer<typeof ImageNodeSchema>;
 
-export const VectorNodeSchema = BaseNodeSchema.extend({
+const VECTOR_SOURCE_ERROR =
+  "VectorNode must provide either svgPath or both iconLibrary and iconName";
+
+const hasVectorSource = (node: {
+  svgPath?: string;
+  iconLibrary?: string;
+  iconName?: string;
+}): boolean => Boolean(node.svgPath || (node.iconLibrary && node.iconName));
+
+const BaseVectorNodeSchema = BaseNodeSchema.extend({
   type: z.literal("VECTOR"),
   iconLibrary: z.string().min(1).optional(),
   iconName: z.string().min(1).optional(),
   svgPath: z.string().min(1).optional(),
   viewBox: z.string().min(1).optional(),
   color: ColorSchema.optional(),
+});
+
+export const VectorNodeSchema = BaseVectorNodeSchema.refine(hasVectorSource, {
+  message: VECTOR_SOURCE_ERROR,
 });
 export type VectorNode = z.infer<typeof VectorNodeSchema>;
 
@@ -324,13 +340,21 @@ export const FrameNodeSchema = BaseFrameNodeSchema.extend({
     .default([]),
 });
 
-export const IRNodeSchema: z.ZodType<IRNode, z.ZodTypeDef, unknown> =
-  z.discriminatedUnion("type", [
+export const IRNodeSchema: z.ZodType<IRNode, z.ZodTypeDef, unknown> = z
+  .discriminatedUnion("type", [
     FrameNodeSchema,
     TextNodeSchema,
     ImageNodeSchema,
-    VectorNodeSchema,
-  ]);
+    BaseVectorNodeSchema,
+  ])
+  .superRefine((node, ctx) => {
+    if (node.type === "VECTOR" && !hasVectorSource(node)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: VECTOR_SOURCE_ERROR,
+      });
+    }
+  });
 
 // ---------------------------------------------------------------------------
 // Document & Assets

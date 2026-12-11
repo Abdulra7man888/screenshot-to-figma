@@ -8,6 +8,7 @@ import {
   FrameNodeSchema,
   IRNodeSchema,
   ImageNodeSchema,
+  LineHeightSchema,
   PaddingSchema,
   StrokeSchema,
   TextNodeSchema,
@@ -356,6 +357,74 @@ describe("IRNodeSchema & Nested Auto Layout Trees", () => {
           },
         ],
       }).success
+    ).toBe(false);
+  });
+
+  it("validates LineHeightSchema including AUTO without value, PIXELS/PERCENT with value, and numeric shorthand", () => {
+    expect(LineHeightSchema.safeParse({ unit: "AUTO" }).success).toBe(true);
+    expect(LineHeightSchema.safeParse(24).success).toBe(true);
+    expect(
+      LineHeightSchema.safeParse({ value: 28, unit: "PIXELS" }).success
+    ).toBe(true);
+    expect(
+      LineHeightSchema.safeParse({ value: 150, unit: "PERCENT" }).success
+    ).toBe(true);
+
+    // PIXELS and PERCENT still require positive value
+    expect(LineHeightSchema.safeParse({ unit: "PIXELS" }).success).toBe(false);
+    expect(LineHeightSchema.safeParse({ unit: "PERCENT" }).success).toBe(false);
+    expect(
+      LineHeightSchema.safeParse({ value: 0, unit: "PIXELS" }).success
+    ).toBe(false);
+
+    // Works inside TextNodeSchema
+    expect(
+      TextNodeSchema.safeParse({
+        id: "t-auto",
+        name: "Auto Line Height Text",
+        type: "TEXT",
+        bounds: { x: 0, y: 0, width: 120, height: 24 },
+        characters: "Auto line height",
+        fontFamily: "Inter",
+        fontSize: 16,
+        lineHeight: { unit: "AUTO" },
+      }).success
+    ).toBe(true);
+  });
+
+  it("enforces VectorNode requires either svgPath or both iconLibrary and iconName", () => {
+    const baseVector = {
+      id: "v-1",
+      name: "Icon",
+      type: "VECTOR" as const,
+      bounds: { x: 0, y: 0, width: 24, height: 24 },
+    };
+
+    // Valid: svgPath only
+    expect(
+      VectorNodeSchema.safeParse({ ...baseVector, svgPath: "M0 0L24 24" })
+        .success
+    ).toBe(true);
+    // Valid: iconLibrary + iconName
+    expect(
+      VectorNodeSchema.safeParse({
+        ...baseVector,
+        iconLibrary: "lucide",
+        iconName: "search",
+      }).success
+    ).toBe(true);
+
+    // Invalid: neither svgPath nor iconLibrary+iconName
+    expect(VectorNodeSchema.safeParse(baseVector).success).toBe(false);
+    expect(IRNodeSchema.safeParse(baseVector).success).toBe(false);
+
+    // Invalid: only iconLibrary or only iconName without svgPath
+    expect(
+      VectorNodeSchema.safeParse({ ...baseVector, iconLibrary: "lucide" })
+        .success
+    ).toBe(false);
+    expect(
+      IRNodeSchema.safeParse({ ...baseVector, iconName: "search" }).success
     ).toBe(false);
   });
 
