@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import pytest
+
+from layout_solver.compiler import IRCompiler
+from layout_solver.models import (
+    BoundingBox,
+    DetectedElement,
+    SampledColors,
+    VisionExtractionResult,
+)
+from layout_solver.vlm_grouper import HeuristicSemanticGrouper, OpenAIVLMGrouper
+
+
+def _build_full_page_extraction() -> VisionExtractionResult:
+    return VisionExtractionResult(
+        image_width=1200,
+        image_height=760,
+        canvas_background_hex="#F8FAFC",
+        elements=[
+            DetectedElement(
+                id="nav",
+                kind="CONTAINER",
+                bounds=BoundingBox(x=0, y=0, width=1200, height=64),
+                confidence=0.95,
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+                children_ids=["nav-brand", "nav-search-icon"],
+            ),
+            DetectedElement(
+                id="nav-brand",
+                kind="TEXT",
+                bounds=BoundingBox(x=32, y=18, width=160, height=28),
+                confidence=0.98,
+                text="SnapFigma",
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+                parent_id="nav",
+            ),
+            DetectedElement(
+                id="nav-search-icon",
+                kind="ICON",
+                bounds=BoundingBox(x=1144, y=20, width=24, height=24),
+                confidence=0.9,
+                colors=SampledColors(
+                    background_hex="#64748B", foreground_hex="#FFFFFF"
+                ),
+                parent_id="nav",
+            ),
+            DetectedElement(
+                id="hero",
+                kind="CONTAINER",
+                bounds=BoundingBox(x=120, y=104, width=960, height=320),
+                confidence=0.94,
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+                children_ids=["hero-avatar", "hero-title", "hero-cta"],
+            ),
+            DetectedElement(
+                id="hero-avatar",
+                kind="IMAGE",
+                bounds=BoundingBox(x=152, y=136, width=64, height=64),
+                confidence=0.92,
+                parent_id="hero",
+            ),
+            DetectedElement(
+                id="hero-title",
+                kind="TEXT",
+                bounds=BoundingBox(x=152, y=220, width=420, height=36),
+                confidence=0.97,
+                text="Convert Screenshots to Figma",
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+                parent_id="hero",
+            ),
+            DetectedElement(
+                id="hero-cta",
+                kind="BUTTON",
+                bounds=BoundingBox(x=152, y=280, width=180, height=44),
+                confidence=0.95,
+                text="Start Free",
+                colors=SampledColors(
+                    background_hex="#2563EB", foreground_hex="#FFFFFF"
+                ),
+                parent_id="hero",
+            ),
+        ],
+        root_element_ids=["nav", "hero"],
+    )
+
+
+def test_end_to_end_compilation_produces_valid_ir_v1_with_high_auto_layout_coverage() -> None:
+    extraction = _build_full_page_extraction()
+    grouper = HeuristicSemanticGrouper()
+    semantics = grouper.group(extraction)
+
+    assert semantics.get("nav") is not None
+    assert semantics.get("nav").role == "Navbar"  # type: ignore[union-attr]
+    assert semantics.get("hero").role == "HeroCard"  # type: ignore[union-attr]
+    assert semantics.get("hero-cta").role == "PrimaryButton"  # type: ignore[union-attr]
+    assert semantics.get("nav-search-icon").icon_library == "lucide"  # type: ignore[union-attr]
+    assert semantics.get("nav-search-icon").icon_name == "search"  # type: ignore[union-attr]
+
+    compiler = IRCompiler()
+    result = compiler.compile_with_metrics(extraction, semantics)
+    doc = result.document
+
+    assert doc["version"] == "1.0"
+    assert doc["canvas"] == {
+        "width": 1200.0,
+        "height": 760.0,
+        "backgroundColor": "#F8FAFC",
+    }
+    assert doc["root"]["type"] == "FRAME"
+    assert doc["root"]["layoutMode"] == "VERTICAL"
+    assert result.auto_layout_coverage >= 80.0
+    assert result.multi_child_frames >= 3
+    assert result.auto_layout_frames == result.multi_child_frames
+
+    # Verify IMAGE asset registration & cropBox
+    assert "asset-hero-avatar" in doc["assets"]
+    hero_node = doc["root"]["children"][1]
+    avatar_node = hero_node["children"][0]
+    assert avatar_node["type"] == "IMAGE"
+    assert avatar_node["assetId"] == "asset-hero-avatar"
+    assert avatar_node["cropBox"] == avatar_node["bounds"]
+    assert avatar_node["scaleMode"] == "CROP"
+
+    # Verify VECTOR node satisfies IR v1 source invariant (iconLibrary + iconName)
+    nav_node = doc["root"]["children"][0]
+    assert nav_node["layoutMode"] == "HORIZONTAL"
+    assert nav_node["primaryAxisAlignItems"] == "SPACE_BETWEEN"
+    icon_node = nav_node["children"][1]
+    assert icon_node["type"] == "VECTOR"
+    assert icon_node["iconLibrary"] == "lucide"
+    assert icon_node["iconName"] == "search"
+
+    # Verify TEXT node uses AUTO lineHeight
+    brand_node = nav_node["children"][0]
+    assert brand_node["type"] == "TEXT"
+    assert brand_node["lineHeight"] == {"unit": "AUTO"}
+
+
+def test_openai_vlm_grouper_fallback_and_strict_mode() -> None:
+    extraction = _build_full_page_extraction()
+
+    fallback_grouper = OpenAIVLMGrouper(api_key=None, fallback_to_heuristic=True)
+    sem = fallback_grouper.group(extraction)
+    assert sem.get("nav") is not None
+
+    strict_grouper = OpenAIVLMGrouper(api_key=None, fallback_to_heuristic=False)
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        strict_grouper.group(extraction)
