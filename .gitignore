@@ -4,6 +4,7 @@ build/
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
 .env
 .env.local
 .DS_Store
