@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "visual-verifier"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.9.0",
+    "pillow>=10.4.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+playwright = [
+    "playwright>=1.48.0",
+]
+lpips = [
+    "lpips>=0.1.4",
+    "torch>=2.4.0",
+]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["visual_verifier*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
