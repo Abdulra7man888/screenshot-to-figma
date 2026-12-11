@@ -122,7 +122,12 @@ class IRCompiler:
                     and node.bounds.height <= font_size * 2.2
                 )
                 text_auto_resize = "WIDTH_AND_HEIGHT" if is_single_line else "HEIGHT"
-                font_weight = 700 if font_size >= 24 else (600 if font_size >= 18 else 400)
+                if el and el.font_weight_hint is not None:
+                    font_weight = el.font_weight_hint
+                else:
+                    font_weight = (
+                        700 if font_size >= 24 else (600 if font_size >= 18 else 400)
+                    )
                 color = (
                     el.colors.foreground_hex
                     if el and el.colors

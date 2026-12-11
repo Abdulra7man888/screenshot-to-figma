@@ -167,3 +167,143 @@ def sample_region_colors(
         stroke_hex=stroke_hex,
         is_gradient=is_gradient,
     )
+
+
+def sample_peak_text_color(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+) -> str:
+    """
+    Sample crisp foreground ink color for a TEXT patch from the 85th-95th
+    percentile distance band relative to the local background median, avoiding
+    anti-aliased fringe washout on both dark and light backgrounds.
+    """
+    pixels = patch.astype(np.float32).reshape(-1, 3)
+    if pixels.size == 0:
+        return "#0F172A" if _luminance(bg_rgb) > 128.0 else "#FFFFFF"
+
+    bg = bg_rgb.astype(np.float32)
+    dists = np.linalg.norm(pixels - bg, axis=1)
+
+    fg_mask = dists >= 20.0
+    if not np.any(fg_mask):
+        fg_mask = dists >= 10.0
+    if not np.any(fg_mask):
+        return "#0F172A" if _luminance(bg) > 128.0 else "#FFFFFF"
+
+    fg_pixels = pixels[fg_mask]
+    fg_dists = dists[fg_mask]
+
+    p85 = float(np.percentile(fg_dists, 85))
+    p95 = float(np.percentile(fg_dists, 95))
+    band = fg_pixels[(fg_dists >= p85) & (fg_dists <= p95)]
+    if band.size == 0:
+        band = fg_pixels[fg_dists >= p85]
+
+    fg_rgb = np.median(band, axis=0)
+    return rgb_to_hex(int(fg_rgb[0]), int(fg_rgb[1]), int(fg_rgb[2]))
+
+
+def estimate_font_weight_hint(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+    text_height: float,
+) -> int:
+    """
+    Estimate a Figma-compatible font weight hint (400, 500, 600, or 700) from
+    foreground ink stroke density inside the tight text crop combined with text
+    height.
+    """
+    if patch.ndim != 3 or patch.size == 0:
+        return 700 if text_height >= 32.0 else (600 if text_height >= 24.0 else 400)
+
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = bg_rgb.astype(np.float32)
+    dist_2d = np.linalg.norm(rgb - bg, axis=2)
+
+    fg_dists = dist_2d[dist_2d >= 20.0]
+    if fg_dists.size < 4:
+        return 700 if text_height >= 32.0 else 400
+
+    peak_dist = float(np.percentile(fg_dists, 90))
+    ink_mask = dist_2d >= max(24.0, peak_dist * 0.45)
+    ys, xs = np.nonzero(ink_mask)
+    if ys.size < 4:
+        return 700 if text_height >= 32.0 else 400
+
+    tight_crop = ink_mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    density = float(np.mean(tight_crop))
+
+    if text_height >= 32.0:
+        if density >= 0.28:
+            return 700
+        if density >= 0.20:
+            return 600
+        return 500
+    if text_height >= 22.0:
+        if density >= 0.34:
+            return 700
+        if density >= 0.26:
+            return 600
+        if density >= 0.20:
+            return 500
+        return 400
+    if density >= 0.40:
+        return 700
+    if density >= 0.32:
+        return 600
+    if density >= 0.24:
+        return 500
+    return 400
+
+
+def sample_text_appearance(
+    image: Image.Image,
+    bounds: BoundingBox,
+) -> tuple[SampledColors, int]:
+    """
+    Sample local background, peak-contrast foreground ink color (85th-95th
+    percentile), and font weight hint (400/500/600/700) for a TEXT region.
+    """
+    rgb_img = image.convert("RGB")
+    img_w, img_h = rgb_img.size
+
+    x1 = max(0, min(img_w - 1, int(round(bounds.x))))
+    y1 = max(0, min(img_h - 1, int(round(bounds.y))))
+    x2 = max(x1 + 1, min(img_w, int(round(bounds.x2))))
+    y2 = max(y1 + 1, min(img_h, int(round(bounds.y2))))
+
+    arr = np.asarray(rgb_img, dtype=np.float32)
+    patch = arr[y1:y2, x1:x2]
+
+    # Sample local background from a 2px exterior ring around the tight text box
+    # so dense glyphs do not skew the background median.
+    ring_parts: list[np.ndarray] = []
+    if y1 >= 2:
+        ring_parts.append(arr[y1 - 2 : y1, x1:x2].reshape(-1, 3))
+    if y2 + 2 <= img_h:
+        ring_parts.append(arr[y2 : y2 + 2, x1:x2].reshape(-1, 3))
+    if x1 >= 2:
+        ring_parts.append(arr[y1:y2, x1 - 2 : x1].reshape(-1, 3))
+    if x2 + 2 <= img_w:
+        ring_parts.append(arr[y1:y2, x2 : x2 + 2].reshape(-1, 3))
+
+    non_empty = [p for p in ring_parts if p.size > 0]
+    if non_empty:
+        bg_rgb = np.median(np.concatenate(non_empty, axis=0), axis=0)
+    else:
+        bg_rgb = np.median(_extract_border_pixels(patch, border_px=1), axis=0)
+
+    background_hex = rgb_to_hex(int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]))
+    foreground_hex = sample_peak_text_color(patch, bg_rgb)
+    weight_hint = estimate_font_weight_hint(patch, bg_rgb, bounds.height)
+
+    return (
+        SampledColors(
+            background_hex=background_hex,
+            foreground_hex=foreground_hex,
+            stroke_hex=None,
+            is_gradient=False,
+        ),
+        weight_hint,
+    )

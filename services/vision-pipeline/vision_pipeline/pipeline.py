@@ -10,6 +10,7 @@ from PIL import Image
 from vision_pipeline.color_sampler import (
     sample_canvas_background,
     sample_region_colors,
+    sample_text_appearance,
 )
 from vision_pipeline.detector import ElementDetector, OpenCVContourDetector
 from vision_pipeline.models import (
@@ -152,6 +153,19 @@ class VisionPipeline:
 
         colored: list[DetectedElement] = []
         for el in merged:
+            if el.kind == "TEXT":
+                sampled, weight_hint = sample_text_appearance(image, el.bounds)
+                colored.append(
+                    el.model_copy(
+                        update={
+                            "colors": sampled,
+                            "stroke_hex": None,
+                            "font_weight_hint": weight_hint,
+                        }
+                    )
+                )
+                continue
+
             sampled = sample_region_colors(image, el.bounds)
             stroke = el.stroke_hex or (
                 sampled.stroke_hex
