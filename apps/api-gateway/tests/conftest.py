@@ -123,6 +123,7 @@ def test_settings() -> Settings:
     return Settings(
         max_upload_bytes=1024,
         use_in_memory_backends=True,
+        pipeline_mode="distributed",
     )
 
 

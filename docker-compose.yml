@@ -3,6 +3,11 @@ services:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   minio:
     image: minio/minio:latest
@@ -13,3 +18,35 @@ services:
     ports:
       - "9000:9000"
       - "9001:9001"
+
+  api-gateway:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      SNAPFIGMA_REDIS_URL: redis://redis:6379/0
+      SNAPFIGMA_S3_ENDPOINT_URL: http://minio:9000
+      PIPELINE_MODE: local
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "pip install --no-cache-dir -e ./services/vision-pipeline -e ./services/layout-solver -e ./services/visual-verifier -e ./services/pipeline-worker -e ./apps/api-gateway &&
+      uvicorn app.main:app --app-dir apps/api-gateway --host 0.0.0.0 --port 8000"
+
+  pipeline-worker:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      SNAPFIGMA_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "pip install --no-cache-dir -e ./services/vision-pipeline -e ./services/layout-solver -e ./services/visual-verifier -e ./apps/api-gateway -e ./services/pipeline-worker &&
+      python -m pipeline_worker.worker"

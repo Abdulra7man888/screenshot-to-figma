@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import (
+    BackgroundTasks,
     FastAPI,
     File,
     HTTPException,
@@ -30,6 +31,7 @@ from app.services.cache import (
     RedisIRCache,
     compute_image_sha256,
 )
+from app.services.jobs import LocalPipelineRunner
 from app.services.queue import (
     InMemoryJobQueue,
     JobQueue,
@@ -45,6 +47,7 @@ def create_app(
     settings: Optional[Settings] = None,
     cache: Optional[IRCache] = None,
     queue: Optional[JobQueue] = None,
+    pipeline: Optional[object] = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
 
@@ -112,6 +115,7 @@ def create_app(
     )
     async def create_job(
         response: Response,
+        background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
     ) -> JobCreateResponse:
         content_type = (file.content_type or "").lower()
@@ -168,6 +172,15 @@ def create_app(
             content_type=content_type,
             image_size=len(data),
         )
+        if cfg.pipeline_mode == "local":
+            runner = LocalPipelineRunner(
+                queue=job_queue,
+                cache=ir_cache,
+                cache_ttl_seconds=cfg.cache_ttl_seconds,
+                pipeline=pipeline,
+            )
+            background_tasks.add_task(runner.run, job_id, data, image_hash)
+
         response.status_code = status.HTTP_202_ACCEPTED
         return JobCreateResponse(
             job_id=record.job_id,
