@@ -19,8 +19,9 @@ class ElementDetector(ABC):
 
 def _is_high_variance_visual(patch: np.ndarray) -> bool:
     """
-    Detect charts, avatars, and photos by checking interior color variance and
-    edge density. Solid cards/buttons have low interior variance.
+    Detect real photos and avatars by checking interior color variance, edge
+    density, and multi-color richness (distinct quantized RGB buckets), so
+    flat/2-color UI cards and line charts are excluded.
     """
     h, w, _ = patch.shape
     if h < 48 or w < 48:
@@ -32,7 +33,65 @@ def _is_high_variance_visual(patch: np.ndarray) -> bool:
     dx = np.max(np.abs(np.diff(inner, axis=1)), axis=2)
     dy = np.max(np.abs(np.diff(inner, axis=0)), axis=2)
     edge_density = float(np.mean(dx > 20.0) + np.mean(dy > 20.0)) / 2.0
-    return color_std >= 38.0 and edge_density >= 0.08
+    if not (color_std >= 38.0 and edge_density >= 0.08):
+        return False
+
+    # Require rich color diversity typical of real photos/avatars rather than
+    # 2-3 color UI cards or flat illustrations.
+    quantized = (inner.reshape(-1, 3) // 16).astype(np.int32)
+    packed = quantized[:, 0] * 256 + quantized[:, 1] * 16 + quantized[:, 2]
+    unique_buckets = int(np.unique(packed).size)
+    return unique_buckets >= 24
+
+
+def _is_circular_avatar(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> bool:
+    """
+    Detect circular avatars: square-ish IMAGE boxes whose 4 corners all match
+    the surrounding exterior background while differing from the interior center.
+    """
+    if w < 24 or h < 24:
+        return False
+    aspect = w / max(float(h), 1.0)
+    if not (0.8 <= aspect <= 1.25):
+        return False
+
+    img_h, img_w = arr.shape[:2]
+    corners = np.array(
+        [
+            arr[y, x],
+            arr[y, min(img_w - 1, x + w - 1)],
+            arr[min(img_h - 1, y + h - 1), x],
+            arr[min(img_h - 1, y + h - 1), min(img_w - 1, x + w - 1)],
+        ],
+        dtype=np.float32,
+    )
+    corner_med = np.median(corners, axis=0)
+    if float(np.max(np.linalg.norm(corners - corner_med, axis=1))) > 18.0:
+        return False
+
+    # If exterior pixels exist just outside the box, verify corners match exterior
+    ext_samples: list[np.ndarray] = []
+    if x > 0:
+        ext_samples.append(arr[y, x - 1].astype(np.float32))
+    if y > 0:
+        ext_samples.append(arr[y - 1, x].astype(np.float32))
+    if x + w < img_w:
+        ext_samples.append(arr[y, x + w].astype(np.float32))
+    if y + h < img_h:
+        ext_samples.append(arr[y + h, x].astype(np.float32))
+    if ext_samples:
+        ext_med = np.median(np.stack(ext_samples, axis=0), axis=0)
+        if float(np.linalg.norm(corner_med - ext_med)) > 20.0:
+            return False
+
+    center_px = arr[y + h // 2, x + w // 2].astype(np.float32)
+    return float(np.linalg.norm(center_px - corner_med)) >= 20.0
 
 
 def _is_chart_region(patch: np.ndarray) -> bool:
@@ -129,7 +188,7 @@ def _classify_box(
         and height >= 56
         and _is_chart_region(patch)
     ):
-        return "IMAGE"
+        return "CHART"
     if 24 <= height <= 64 and aspect >= 1.8 and area < canvas_area * 0.25:
         return "BUTTON"
     if _is_high_variance_visual(patch) and area < canvas_area * 0.6:
@@ -258,7 +317,10 @@ class OpenCVContourDetector(ElementDetector):
 
             patch = arr[y : y + h, x : x + w]
             kind = _classify_box(float(w), float(h), canvas_area, patch)
-            radius = _estimate_corner_radius(arr, x, y, w, h)
+            if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
+                radius = float(min(w, h)) / 2.0
+            else:
+                radius = _estimate_corner_radius(arr, x, y, w, h)
 
             elements.append(
                 DetectedElement(

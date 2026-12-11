@@ -381,7 +381,7 @@ def _element_to_ir_kind(el: DetectedElement) -> str:
         return "TEXT"
     if el.kind == "IMAGE":
         return "IMAGE"
-    if el.kind == "ICON":
+    if el.kind in ("ICON", "CHART"):
         return "VECTOR"
     return "FRAME"
 

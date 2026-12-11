@@ -67,7 +67,7 @@ def class_aware_nms(
     return kept
 
 
-_LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE"})
+_LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE", "CHART"})
 _ENCLOSING_PARENT_KINDS = frozenset({"CONTAINER", "BUTTON"})
 _RELAXED_CHILD_KINDS = frozenset({"TEXT", "ICON"})
 

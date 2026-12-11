@@ -4,7 +4,9 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-ElementKind = Literal["CONTAINER", "BUTTON", "TEXT", "IMAGE", "ICON", "INPUT"]
+ElementKind = Literal[
+    "CONTAINER", "BUTTON", "TEXT", "IMAGE", "ICON", "INPUT", "CHART"
+]
 LayoutMode = Literal["NONE", "HORIZONTAL", "VERTICAL"]
 PrimaryAxisAlignItems = Literal["MIN", "CENTER", "MAX", "SPACE_BETWEEN"]
 CounterAxisAlignItems = Literal["MIN", "CENTER", "MAX"]
@@ -59,6 +61,7 @@ class DetectedElement(BaseModel):
     colors: Optional[SampledColors] = None
     stroke_hex: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     corner_radius: Optional[float] = Field(default=None, ge=0.0)
+    svg_path: Optional[str] = None
     parent_id: Optional[str] = None
     children_ids: list[str] = Field(default_factory=list)
 

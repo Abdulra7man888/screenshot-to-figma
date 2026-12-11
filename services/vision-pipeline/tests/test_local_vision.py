@@ -132,7 +132,7 @@ def _make_line_chart_patch(
     return np.asarray(img, dtype=np.uint8)
 
 
-def test_chart_region_classifies_dark_and_light_charts_as_image_and_solid_cards_as_container() -> None:
+def test_chart_region_classifies_dark_and_light_charts_as_chart_and_solid_cards_as_container() -> None:
     canvas_area = 1280.0 * 720.0
 
     # Dark-mode finance area chart
@@ -143,7 +143,7 @@ def test_chart_region_classifies_dark_and_light_charts_as_image_and_solid_cards_
         border_hex="#1E293B",
     )
     assert _is_chart_region(dark_chart) is True
-    assert _classify_box(320.0, 160.0, canvas_area, dark_chart) == "IMAGE"
+    assert _classify_box(320.0, 160.0, canvas_area, dark_chart) == "CHART"
 
     # Light-mode SaaS line/area chart
     light_chart = _make_line_chart_patch(
@@ -153,7 +153,7 @@ def test_chart_region_classifies_dark_and_light_charts_as_image_and_solid_cards_
         border_hex="#E2E8F0",
     )
     assert _is_chart_region(light_chart) is True
-    assert _classify_box(320.0, 160.0, canvas_area, light_chart) == "IMAGE"
+    assert _classify_box(320.0, 160.0, canvas_area, light_chart) == "CHART"
 
     # Plain solid dark card with subtle border must remain CONTAINER
     dark_card = Image.new("RGB", (320, 160), "#0F172A")

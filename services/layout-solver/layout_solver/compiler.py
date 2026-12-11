@@ -154,7 +154,7 @@ class IRCompiler:
                     "width": max(1.0, bounds["width"]),
                     "height": max(1.0, bounds["height"]),
                 }
-                return {
+                image_dict: dict[str, Any] = {
                     "id": node.id,
                     "name": name,
                     "type": "IMAGE",
@@ -165,17 +165,27 @@ class IRCompiler:
                     "cropBox": bounds,
                     "scaleMode": "CROP",
                 }
+                if (
+                    node.element
+                    and node.element.corner_radius is not None
+                    and node.element.corner_radius > 0
+                ):
+                    image_dict["cornerRadius"] = round(
+                        float(node.element.corner_radius), 2
+                    )
+                return image_dict
 
             if node.kind == "VECTOR":
                 el = node.element
                 icon_library = (ann.icon_library if ann else None) or "lucide"
                 icon_name = (ann.icon_name if ann else None) or "circle"
-                color = (
-                    el.colors.background_hex
-                    if el and el.colors
-                    else "#0F172A"
-                )
-                return {
+                if el and el.svg_path and el.colors:
+                    color = el.colors.foreground_hex
+                elif el and el.colors:
+                    color = el.colors.background_hex
+                else:
+                    color = "#0F172A"
+                vector_dict: dict[str, Any] = {
                     "id": node.id,
                     "name": name,
                     "type": "VECTOR",
@@ -186,6 +196,9 @@ class IRCompiler:
                     "iconName": icon_name,
                     "color": color,
                 }
+                if el and el.svg_path:
+                    vector_dict["svgPath"] = el.svg_path
+                return vector_dict
 
             # FRAME
             layout = node.auto_layout
