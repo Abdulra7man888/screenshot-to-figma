@@ -12,14 +12,14 @@ from vision_pipeline.color_sampler import (
 from vision_pipeline.detector import ElementDetector, OpenCVContourDetector
 from vision_pipeline.models import DetectedElement, VisionExtractionResult
 from vision_pipeline.nms import build_containment_tree, class_aware_nms
-from vision_pipeline.ocr import MockOCREngine, OCREngine
+from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
 
 
 class VisionPipeline:
     """
     End-to-end screenshot extraction orchestrator:
     image decoding -> element detection -> OCR -> class-aware NMS ->
-    color sampling -> spatial containment hierarchy.
+    color & stroke sampling -> spatial containment hierarchy.
     """
 
     def __init__(
@@ -30,7 +30,7 @@ class VisionPipeline:
         containment_threshold: float = 0.85,
     ) -> None:
         self.detector = detector or OpenCVContourDetector()
-        self.ocr_engine = ocr_engine or MockOCREngine()
+        self.ocr_engine = ocr_engine or create_default_ocr_engine()
         self.nms_iou_threshold = nms_iou_threshold
         self.containment_threshold = containment_threshold
 
@@ -61,12 +61,22 @@ class VisionPipeline:
             iou_threshold=self.nms_iou_threshold,
         )
 
-        colored = [
-            el.model_copy(
-                update={"colors": sample_region_colors(image, el.bounds)}
+        colored: list[DetectedElement] = []
+        for el in merged:
+            sampled = sample_region_colors(image, el.bounds)
+            stroke = el.stroke_hex or (
+                sampled.stroke_hex
+                if sampled.stroke_hex and sampled.stroke_hex != sampled.background_hex
+                else None
             )
-            for el in merged
-        ]
+            colored.append(
+                el.model_copy(
+                    update={
+                        "colors": sampled,
+                        "stroke_hex": stroke,
+                    }
+                )
+            )
 
         hierarchy, root_ids = build_containment_tree(
             colored,

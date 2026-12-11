@@ -40,6 +40,7 @@ class BoundingBox(BaseModel):
 class SampledColors(BaseModel):
     background_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
     foreground_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    stroke_hex: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     is_gradient: bool = False
 
 
@@ -56,6 +57,8 @@ class DetectedElement(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     text: Optional[str] = None
     colors: Optional[SampledColors] = None
+    stroke_hex: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    corner_radius: Optional[float] = Field(default=None, ge=0.0)
     parent_id: Optional[str] = None
     children_ids: list[str] = Field(default_factory=list)
 
