@@ -22,6 +22,18 @@ async def test_health_endpoint(async_client: httpx.AsyncClient) -> None:
     assert response.json() == {"status": "ok", "version": "0.1.0"}
 
 
+async def test_cors_allows_figma_null_origin(async_client: httpx.AsyncClient) -> None:
+    preflight = await async_client.options(
+        "/v1/jobs",
+        headers={
+            "Origin": "null",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == "*"
+
+
 async def test_rejects_invalid_file_type(async_client: httpx.AsyncClient) -> None:
     response = await async_client.post(
         "/v1/jobs",

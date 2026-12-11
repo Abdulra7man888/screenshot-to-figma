@@ -90,10 +90,11 @@ def create_app(
     if queue is not None:
         app.state.queue = queue
 
+    allow_origins = cfg.cors_origins or ["*"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cfg.cors_origins,
-        allow_credentials=True,
+        allow_origins=allow_origins,
+        allow_credentials="*" not in allow_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )
