@@ -67,6 +67,17 @@ def class_aware_nms(
     return kept
 
 
+_LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE"})
+_ENCLOSING_PARENT_KINDS = frozenset({"CONTAINER", "BUTTON"})
+_RELAXED_CHILD_KINDS = frozenset({"TEXT", "ICON"})
+
+
+def _center_strictly_inside(inner: BoundingBox, outer: BoundingBox) -> bool:
+    cx = inner.x + inner.width / 2.0
+    cy = inner.y + inner.height / 2.0
+    return outer.x < cx < outer.x2 and outer.y < cy < outer.y2
+
+
 def build_containment_tree(
     elements: Sequence[DetectedElement],
     containment_threshold: float = 0.85,
@@ -86,13 +97,24 @@ def build_containment_tree(
         for candidate in cloned:
             if candidate.id == child.id:
                 continue
+            # Leaf nodes (TEXT, ICON, IMAGE) must never become parents
+            if candidate.kind in _LEAF_KINDS:
+                continue
             # Parent must be strictly larger than child
             if candidate.bounds.area <= child.bounds.area * 1.05:
                 continue
+
+            ratio = containment_ratio(child.bounds, candidate.bounds)
             if (
-                containment_ratio(child.bounds, candidate.bounds)
-                < containment_threshold
+                child.kind in _RELAXED_CHILD_KINDS
+                and candidate.kind in _ENCLOSING_PARENT_KINDS
             ):
+                relaxed_threshold = min(containment_threshold, 0.70)
+                if ratio < relaxed_threshold and not _center_strictly_inside(
+                    child.bounds, candidate.bounds
+                ):
+                    continue
+            elif ratio < containment_threshold:
                 continue
 
             if best_parent is None:

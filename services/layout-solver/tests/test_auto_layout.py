@@ -96,3 +96,64 @@ def test_mixed_header_row_and_vertical_cards_synthesizes_row_wrapper() -> None:
     assert row_wrapper.auto_layout.layout_mode == "HORIZONTAL"
     assert row_wrapper.auto_layout.primary_axis_align_items == "SPACE_BETWEEN"
     assert [c.id for c in row_wrapper.children] == ["header-title", "header-btn"]
+
+
+def test_layout_mode_none_sorts_children_back_to_front_z_order() -> None:
+    # Overlapping siblings force layoutMode == "NONE" on root; ensure
+    # FRAME (largest -> smallest) -> IMAGE -> VECTOR -> TEXT painting order.
+    extraction = VisionExtractionResult(
+        image_width=600,
+        image_height=400,
+        canvas_background_hex="#0F172A",
+        elements=[
+            DetectedElement(
+                id="title-text",
+                kind="TEXT",
+                bounds=BoundingBox(x=40, y=40, width=180, height=24),
+                confidence=0.98,
+                text="Top Holdings",
+            ),
+            DetectedElement(
+                id="coin-icon",
+                kind="ICON",
+                bounds=BoundingBox(x=40, y=80, width=24, height=24),
+                confidence=0.9,
+            ),
+            DetectedElement(
+                id="spark-chart",
+                kind="IMAGE",
+                bounds=BoundingBox(x=40, y=60, width=200, height=100),
+                confidence=0.9,
+            ),
+            DetectedElement(
+                id="small-card",
+                kind="CONTAINER",
+                bounds=BoundingBox(x=30, y=30, width=220, height=140),
+                confidence=0.9,
+            ),
+            DetectedElement(
+                id="large-card",
+                kind="CONTAINER",
+                bounds=BoundingBox(x=20, y=20, width=500, height=300),
+                confidence=0.9,
+            ),
+        ],
+        root_element_ids=[
+            "title-text",
+            "coin-icon",
+            "spark-chart",
+            "small-card",
+            "large-card",
+        ],
+    )
+
+    root = solve_layout_tree(extraction)
+    assert root.auto_layout is not None
+    assert root.auto_layout.layout_mode == "NONE"
+    assert [c.id for c in root.children] == [
+        "large-card",
+        "small-card",
+        "spark-chart",
+        "coin-icon",
+        "title-text",
+    ]

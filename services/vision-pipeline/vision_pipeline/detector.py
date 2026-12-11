@@ -35,6 +35,48 @@ def _is_high_variance_visual(patch: np.ndarray) -> bool:
     return color_std >= 38.0 and edge_density >= 0.08
 
 
+def _is_chart_region(patch: np.ndarray) -> bool:
+    """
+    Detect dark-mode or light-mode line/area charts and sparklines whose
+    interior is mostly uniform background with a foreground/accent curve
+    spanning horizontally with non-trivial vertical variation.
+    """
+    h, w, _ = patch.shape
+    if w < 100 or h < 56:
+        return False
+    inner = patch[6:-6, 6:-6, :].astype(np.float32)
+    inner_h, inner_w, _ = inner.shape
+    if inner_h < 20 or inner_w < 40:
+        return False
+
+    # Background baseline via per-channel median of the interior
+    bg_median = np.median(inner.reshape(-1, 3), axis=0)
+    dist = np.max(np.abs(inner - bg_median), axis=2)
+    chroma = np.max(inner, axis=2) - np.min(inner, axis=2)
+
+    # Require pixels to depart from the background median so tinted solid dark
+    # cards (e.g. #0F172A with chroma ~27) do not self-trigger as foreground.
+    active = (dist >= 22.0) | ((dist >= 10.0) & (chroma >= 24.0))
+    ratio = float(np.mean(active))
+    if not (0.015 <= ratio <= 0.55):
+        return False
+
+    # Horizontal span: active foreground pixels appear across >= 35% of columns
+    col_coverage = float(np.mean(np.any(active, axis=0)))
+    if col_coverage < 0.35:
+        return False
+
+    # Vertical variation: std of active pixel y-coordinates >= height * 0.08
+    ys, _ = np.nonzero(active)
+    if ys.size < 16:
+        return False
+    y_std = float(np.std(ys.astype(np.float32)))
+    if y_std < float(h) * 0.08:
+        return False
+
+    return True
+
+
 def _estimate_corner_radius(
     arr: np.ndarray,
     x: int,
@@ -81,6 +123,13 @@ def _classify_box(
 
     if width <= 48 and height <= 48 and 0.6 <= aspect <= 1.65:
         return "ICON"
+    if (
+        area < canvas_area * 0.6
+        and width >= 100
+        and height >= 56
+        and _is_chart_region(patch)
+    ):
+        return "IMAGE"
     if 24 <= height <= 64 and aspect >= 1.8 and area < canvas_area * 0.25:
         return "BUTTON"
     if _is_high_variance_visual(patch) and area < canvas_area * 0.6:

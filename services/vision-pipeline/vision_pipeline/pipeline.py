@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from io import BytesIO
 from typing import Optional
 
@@ -10,9 +11,29 @@ from vision_pipeline.color_sampler import (
     sample_region_colors,
 )
 from vision_pipeline.detector import ElementDetector, OpenCVContourDetector
-from vision_pipeline.models import DetectedElement, VisionExtractionResult
+from vision_pipeline.models import (
+    BoundingBox,
+    DetectedElement,
+    OCRRegion,
+    VisionExtractionResult,
+)
 from vision_pipeline.nms import build_containment_tree, class_aware_nms
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
+
+_TEXT_HEAVY_IMAGE_OCR_THRESHOLD = 6
+
+
+def _count_ocr_centers_inside(
+    box: BoundingBox,
+    ocr_regions: Sequence[OCRRegion],
+) -> int:
+    count = 0
+    for region in ocr_regions:
+        cx = region.bounds.x + region.bounds.width / 2.0
+        cy = region.bounds.y + region.bounds.height / 2.0
+        if box.x < cx < box.x2 and box.y < cy < box.y2:
+            count += 1
+    return count
 
 
 class VisionPipeline:
@@ -45,6 +66,20 @@ class VisionPipeline:
         detected = self.detector.detect(image)
         ocr_regions = self.ocr_engine.extract_text(image)
 
+        # Guard against turning text-heavy cards/tables into IMAGE nodes:
+        # demote IMAGE boxes containing a dense grid of OCR text back to CONTAINER
+        # so all inner text remains editable.
+        reconciled_detected: list[DetectedElement] = []
+        for el in detected:
+            if (
+                el.kind == "IMAGE"
+                and _count_ocr_centers_inside(el.bounds, ocr_regions)
+                >= _TEXT_HEAVY_IMAGE_OCR_THRESHOLD
+            ):
+                reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
+            else:
+                reconciled_detected.append(el)
+
         ocr_elements = [
             DetectedElement(
                 id=f"ocr-{idx}",
@@ -57,7 +92,7 @@ class VisionPipeline:
         ]
 
         merged = class_aware_nms(
-            [*detected, *ocr_elements],
+            [*reconciled_detected, *ocr_elements],
             iou_threshold=self.nms_iou_threshold,
         )
 

@@ -104,7 +104,24 @@ class IRCompiler:
 
             if node.kind == "TEXT":
                 el = node.element
-                font_size = round(max(10.0, min(72.0, node.bounds.height * 0.75)), 2)
+                characters = el.text if el and el.text is not None else ""
+                height_based = node.bounds.height * 0.70
+                stripped = characters.strip()
+                if (
+                    "\n" not in characters
+                    and len(stripped) >= 3
+                    and node.bounds.width > 0
+                ):
+                    width_cap = node.bounds.width / max(len(stripped) * 0.52, 1.0)
+                    raw_font_size = min(height_based, width_cap)
+                else:
+                    raw_font_size = height_based
+                font_size = round(max(10.0, min(72.0, raw_font_size)), 2)
+                is_single_line = (
+                    "\n" not in characters
+                    and node.bounds.height <= font_size * 2.2
+                )
+                text_auto_resize = "WIDTH_AND_HEIGHT" if is_single_line else "HEIGHT"
                 font_weight = 700 if font_size >= 24 else (600 if font_size >= 18 else 400)
                 color = (
                     el.colors.foreground_hex
@@ -118,11 +135,12 @@ class IRCompiler:
                     "bounds": bounds,
                     "visible": True,
                     "opacity": 1.0,
-                    "characters": (el.text if el and el.text is not None else ""),
+                    "characters": characters,
                     "fontFamily": "Inter",
                     "fontWeight": font_weight,
                     "fontSize": font_size,
                     "lineHeight": {"unit": "AUTO"},
+                    "textAutoResize": text_auto_resize,
                     "color": color,
                 }
 

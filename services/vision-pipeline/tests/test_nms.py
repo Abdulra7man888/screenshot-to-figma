@@ -88,3 +88,57 @@ def test_build_containment_tree_assigns_tightest_parent() -> None:
     assert by_id["btn"].parent_id == "row"
     assert by_id["btn"].children_ids == ["lbl"]
     assert by_id["lbl"].parent_id == "btn"
+
+
+def test_build_containment_tree_parents_text_and_icon_at_70_percent_or_center_inside() -> None:
+    card = DetectedElement(
+        id="card",
+        kind="CONTAINER",
+        bounds=BoundingBox(x=20, y=100, width=300, height=120),
+        confidence=0.92,
+    )
+    # Protrudes past right edge so overlap is ~0.75 (>= 0.70, < 0.85)
+    edge_text = DetectedElement(
+        id="edge-text",
+        kind="TEXT",
+        bounds=BoundingBox(x=260, y=120, width=80, height=20),
+        confidence=0.95,
+        text="$128,450",
+    )
+    # Protrudes past top edge so overlap is ~0.60 (< 0.70) but center (40, 102) is strictly inside card
+    center_inside_icon = DetectedElement(
+        id="edge-icon",
+        kind="ICON",
+        bounds=BoundingBox(x=28, y=90, width=24, height=24),
+        confidence=0.9,
+    )
+
+    hierarchy, roots = build_containment_tree([card, edge_text, center_inside_icon])
+    by_id = {el.id: el for el in hierarchy}
+
+    assert roots == ["card"]
+    assert by_id["edge-text"].parent_id == "card"
+    assert by_id["edge-icon"].parent_id == "card"
+    assert set(by_id["card"].children_ids) == {"edge-text", "edge-icon"}
+
+
+def test_leaf_kinds_never_become_parents_of_containers() -> None:
+    big_image = DetectedElement(
+        id="img",
+        kind="IMAGE",
+        bounds=BoundingBox(x=0, y=0, width=400, height=300),
+        confidence=0.9,
+    )
+    inner_card = DetectedElement(
+        id="inner-card",
+        kind="CONTAINER",
+        bounds=BoundingBox(x=20, y=20, width=160, height=80),
+        confidence=0.9,
+    )
+
+    hierarchy, roots = build_containment_tree([big_image, inner_card])
+    by_id = {el.id: el for el in hierarchy}
+
+    assert by_id["inner-card"].parent_id is None
+    assert by_id["img"].children_ids == []
+    assert set(roots) == {"img", "inner-card"}

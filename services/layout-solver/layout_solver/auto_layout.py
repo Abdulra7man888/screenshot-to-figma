@@ -362,6 +362,20 @@ def _group_mixed_rows(
     return grouped
 
 
+_Z_ORDER_RANK: dict[str, int] = {
+    "FRAME": 0,
+    "IMAGE": 1,
+    "VECTOR": 2,
+    "TEXT": 3,
+}
+
+
+def _z_order_key(node: SolvedNode) -> tuple[int, float, float, float, str]:
+    rank = _Z_ORDER_RANK.get(node.kind, 2)
+    area_key = -node.bounds.area if node.kind in ("FRAME", "IMAGE") else 0.0
+    return (rank, area_key, node.bounds.y, node.bounds.x, node.id)
+
+
 def _element_to_ir_kind(el: DetectedElement) -> str:
     if el.kind == "TEXT":
         return "TEXT"
@@ -400,6 +414,8 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
             child_nodes.sort(key=lambda c: (c.bounds.x, c.bounds.y))
         elif layout.layout_mode == "VERTICAL":
             child_nodes.sort(key=lambda c: (c.bounds.y, c.bounds.x))
+        else:
+            child_nodes.sort(key=_z_order_key)
 
         return SolvedNode(
             id=el.id,
@@ -429,6 +445,8 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
         root_children.sort(key=lambda c: (c.bounds.x, c.bounds.y))
     elif root_layout.layout_mode == "VERTICAL":
         root_children.sort(key=lambda c: (c.bounds.y, c.bounds.x))
+    else:
+        root_children.sort(key=_z_order_key)
 
     return SolvedNode(
         id="root",

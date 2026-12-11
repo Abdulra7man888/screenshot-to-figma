@@ -186,3 +186,47 @@ def test_compiler_passes_through_card_strokes_and_corner_radius() -> None:
     assert card_node["strokes"] == [
         {"color": "#E2E8F0", "weight": 1, "align": "INSIDE"}
     ]
+
+
+def test_compiler_emits_text_auto_resize_and_width_safe_font_size() -> None:
+    extraction = VisionExtractionResult(
+        image_width=400,
+        image_height=300,
+        canvas_background_hex="#0F172A",
+        elements=[
+            # Tight OCR box for single-line "Analytics" (9 chars, 54px wide, 20px tall)
+            DetectedElement(
+                id="nav-analytics",
+                kind="TEXT",
+                bounds=BoundingBox(x=20, y=20, width=54, height=20),
+                confidence=0.98,
+                text="Analytics",
+                colors=SampledColors(
+                    background_hex="#0F172A", foreground_hex="#F8FAFC"
+                ),
+            ),
+            # Multi-line text with explicit newline
+            DetectedElement(
+                id="body-copy",
+                kind="TEXT",
+                bounds=BoundingBox(x=20, y=60, width=220, height=48),
+                confidence=0.95,
+                text="Line one\nLine two",
+                colors=SampledColors(
+                    background_hex="#0F172A", foreground_hex="#CBD5E1"
+                ),
+            ),
+        ],
+        root_element_ids=["nav-analytics", "body-copy"],
+    )
+
+    doc = IRCompiler().compile(extraction)
+    by_id = {child["id"]: child for child in doc["root"]["children"]}
+
+    analytics = by_id["nav-analytics"]
+    assert analytics["textAutoResize"] == "WIDTH_AND_HEIGHT"
+    # Width cap: 54 / (9 * 0.52) ≈ 11.54 (< height_based 14.0), clamped to >= 10.0
+    assert 10.0 <= analytics["fontSize"] <= 12.0
+
+    body = by_id["body-copy"]
+    assert body["textAutoResize"] == "HEIGHT"
