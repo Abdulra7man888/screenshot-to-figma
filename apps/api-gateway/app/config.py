@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pydantic import Field
+from typing import Literal
+
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +23,10 @@ class Settings(BaseSettings):
     max_upload_bytes: int = Field(default=15 * 1024 * 1024, gt=0)
     cache_ttl_seconds: int = Field(default=86400, gt=0)
     use_in_memory_backends: bool = Field(default=False)
+    pipeline_mode: Literal["local", "distributed"] = Field(
+        default="local",
+        validation_alias=AliasChoices("PIPELINE_MODE", "SNAPFIGMA_PIPELINE_MODE"),
+    )
 
 
 @lru_cache(maxsize=1)
