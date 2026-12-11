@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+ElementKind = Literal["CONTAINER", "BUTTON", "TEXT", "IMAGE", "ICON", "INPUT"]
+
+
+class BoundingBox(BaseModel):
+    x: float
+    y: float
+    width: float = Field(ge=0.0)
+    height: float = Field(ge=0.0)
+
+    @property
+    def x2(self) -> float:
+        return self.x + self.width
+
+    @property
+    def y2(self) -> float:
+        return self.y + self.height
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+
+class SampledColors(BaseModel):
+    background_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    foreground_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    is_gradient: bool = False
+
+
+class OCRRegion(BaseModel):
+    text: str
+    bounds: BoundingBox
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class DetectedElement(BaseModel):
+    id: str = Field(min_length=1)
+    kind: ElementKind
+    bounds: BoundingBox
+    confidence: float = Field(ge=0.0, le=1.0)
+    text: Optional[str] = None
+    colors: Optional[SampledColors] = None
+    parent_id: Optional[str] = None
+    children_ids: list[str] = Field(default_factory=list)
+
+
+class VisionExtractionResult(BaseModel):
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    canvas_background_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    elements: list[DetectedElement] = Field(default_factory=list)
+    ocr_regions: list[OCRRegion] = Field(default_factory=list)
+    root_element_ids: list[str] = Field(default_factory=list)

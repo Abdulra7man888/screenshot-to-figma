@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+
+from vision_pipeline.models import BoundingBox, DetectedElement
+
+
+def intersection_area(a: BoundingBox, b: BoundingBox) -> float:
+    ix1 = max(a.x, b.x)
+    iy1 = max(a.y, b.y)
+    ix2 = min(a.x2, b.x2)
+    iy2 = min(a.y2, b.y2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def compute_iou(a: BoundingBox, b: BoundingBox) -> float:
+    inter = intersection_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = a.area + b.area - inter
+    if union <= 0.0:
+        return 0.0
+    return inter / union
+
+
+def containment_ratio(inner: BoundingBox, outer: BoundingBox) -> float:
+    """Fraction of `inner`'s area that lies inside `outer`."""
+    if inner.area <= 0.0:
+        return 0.0
+    return intersection_area(inner, outer) / inner.area
+
+
+def class_aware_nms(
+    elements: Sequence[DetectedElement],
+    iou_threshold: float = 0.5,
+) -> list[DetectedElement]:
+    """Deterministic class-aware Non-Maximum Suppression."""
+    grouped: dict[str, list[DetectedElement]] = defaultdict(list)
+    for element in elements:
+        grouped[element.kind].append(element)
+
+    kept: list[DetectedElement] = []
+    for kind in sorted(grouped.keys()):
+        candidates = sorted(
+            grouped[kind],
+            key=lambda el: (
+                -el.confidence,
+                -el.bounds.area,
+                el.bounds.y,
+                el.bounds.x,
+                el.id,
+            ),
+        )
+        selected: list[DetectedElement] = []
+        for candidate in candidates:
+            if all(
+                compute_iou(candidate.bounds, existing.bounds) < iou_threshold
+                for existing in selected
+            ):
+                selected.append(candidate)
+        kept.extend(selected)
+
+    kept.sort(key=lambda el: (el.bounds.y, el.bounds.x, -el.bounds.area, el.id))
+    return kept
+
+
+def build_containment_tree(
+    elements: Sequence[DetectedElement],
+    containment_threshold: float = 0.85,
+) -> tuple[list[DetectedElement], list[str]]:
+    """
+    Assign each element to its tightest enclosing parent element based on spatial
+    containment. Returns (updated_elements, root_element_ids).
+    """
+    cloned = [
+        el.model_copy(update={"parent_id": None, "children_ids": []})
+        for el in elements
+    ]
+    by_id = {el.id: el for el in cloned}
+
+    for child in cloned:
+        best_parent: DetectedElement | None = None
+        for candidate in cloned:
+            if candidate.id == child.id:
+                continue
+            # Parent must be strictly larger than child
+            if candidate.bounds.area <= child.bounds.area * 1.05:
+                continue
+            if (
+                containment_ratio(child.bounds, candidate.bounds)
+                < containment_threshold
+            ):
+                continue
+
+            if best_parent is None:
+                best_parent = candidate
+            elif candidate.bounds.area < best_parent.bounds.area:
+                best_parent = candidate
+            elif (
+                candidate.bounds.area == best_parent.bounds.area
+                and candidate.kind == "CONTAINER"
+                and best_parent.kind != "CONTAINER"
+            ):
+                best_parent = candidate
+
+        if best_parent is not None:
+            child.parent_id = best_parent.id
+            by_id[best_parent.id].children_ids.append(child.id)
+
+    # Sort children top-to-bottom, left-to-right for deterministic layout ordering
+    for el in cloned:
+        el.children_ids.sort(
+            key=lambda cid: (by_id[cid].bounds.y, by_id[cid].bounds.x, cid)
+        )
+
+    root_ids = [el.id for el in cloned if el.parent_id is None]
+    root_ids.sort(key=lambda rid: (by_id[rid].bounds.y, by_id[rid].bounds.x, rid))
+    return cloned, root_ids

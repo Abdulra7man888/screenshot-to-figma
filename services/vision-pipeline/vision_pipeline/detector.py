@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import os
+from abc import ABC, abstractmethod
+from collections import deque
+from typing import Optional
+
+import numpy as np
+from PIL import Image
+
+from vision_pipeline.models import BoundingBox, DetectedElement, ElementKind
+
+
+class ElementDetector(ABC):
+    @abstractmethod
+    def detect(self, image: Image.Image) -> list[DetectedElement]:
+        """Detect UI elements in the given PIL RGB image."""
+
+
+def _classify_box(
+    width: float,
+    height: float,
+    canvas_area: float,
+) -> ElementKind:
+    area = width * height
+    aspect = width / max(height, 1.0)
+
+    if width <= 48 and height <= 48 and 0.6 <= aspect <= 1.65:
+        return "ICON"
+    if 24 <= height <= 64 and aspect >= 1.8 and area < canvas_area * 0.25:
+        return "BUTTON"
+    return "CONTAINER"
+
+
+def _extract_boxes_opencv(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
+    import cv2  # type: ignore[import-not-found]
+
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 30, 100)
+    contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    boxes: list[tuple[int, int, int, int]] = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        boxes.append((int(x), int(y), int(w), int(h)))
+    return boxes
+
+
+def _extract_boxes_numpy(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """
+    Pure-NumPy 8-connected edge component extractor used as a deterministic
+    CPU fallback when OpenCV is not installed.
+    """
+    h, w, _ = arr.shape
+    farr = arr.astype(np.int16)
+
+    edge_mask = np.zeros((h, w), dtype=bool)
+    dx = np.max(np.abs(farr[:, 1:, :] - farr[:, :-1, :]), axis=2)
+    dy = np.max(np.abs(farr[1:, :, :] - farr[:-1, :, :]), axis=2)
+    edge_mask[:, 1:] |= dx > 18
+    edge_mask[1:, :] |= dy > 18
+
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.nonzero(edge_mask)
+    boxes: list[tuple[int, int, int, int]] = []
+
+    neighbors = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    )
+
+    for start_y, start_x in zip(ys.tolist(), xs.tolist()):
+        if visited[start_y, start_x]:
+            continue
+        visited[start_y, start_x] = True
+        queue: deque[tuple[int, int]] = deque([(start_y, start_x)])
+        min_x = max_x = start_x
+        min_y = max_y = start_y
+
+        while queue:
+            cy, cx = queue.popleft()
+            if cx < min_x:
+                min_x = cx
+            if cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            if cy > max_y:
+                max_y = cy
+
+            for dy_off, dx_off in neighbors:
+                ny, nx = cy + dy_off, cx + dx_off
+                if 0 <= ny < h and 0 <= nx < w and edge_mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    queue.append((ny, nx))
+
+        boxes.append((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+
+    return boxes
+
+
+class OpenCVContourDetector(ElementDetector):
+    """
+    Fast deterministic UI contour detector that works offline/CPU-only and in CI
+    without GPU weights. Uses OpenCV when available, falling back cleanly to a
+    pure-NumPy edge-component extractor.
+    """
+
+    def __init__(
+        self,
+        min_width: int = 16,
+        min_height: int = 16,
+        max_canvas_coverage: float = 0.96,
+    ) -> None:
+        self.min_width = min_width
+        self.min_height = min_height
+        self.max_canvas_coverage = max_canvas_coverage
+
+    def detect(self, image: Image.Image) -> list[DetectedElement]:
+        arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        img_h, img_w, _ = arr.shape
+        canvas_area = float(img_w * img_h)
+
+        try:
+            raw_boxes = _extract_boxes_opencv(arr)
+        except ImportError:
+            raw_boxes = _extract_boxes_numpy(arr)
+
+        elements: list[DetectedElement] = []
+        seen_boxes: set[tuple[int, int, int, int]] = set()
+
+        for idx, (x, y, w, h) in enumerate(
+            sorted(raw_boxes, key=lambda b: (b[1], b[0], -b[2] * b[3]))
+        ):
+            if w < self.min_width or h < self.min_height:
+                continue
+            if (w * h) / max(canvas_area, 1.0) >= self.max_canvas_coverage:
+                continue
+
+            key = (x, y, w, h)
+            if key in seen_boxes:
+                continue
+            seen_boxes.add(key)
+
+            kind = _classify_box(float(w), float(h), canvas_area)
+            elements.append(
+                DetectedElement(
+                    id=f"det-{idx}",
+                    kind=kind,
+                    bounds=BoundingBox(
+                        x=float(x),
+                        y=float(y),
+                        width=float(w),
+                        height=float(h),
+                    ),
+                    confidence=0.85,
+                )
+            )
+
+        return elements
+
+
+class OmniParserDetector(ElementDetector):
+    """
+    Adapter ready to load YOLO/OmniParser weights when VISION_MODEL_PATH is set.
+    Optionally falls back to OpenCVContourDetector when model weights are absent.
+    """
+
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        fallback_to_opencv: bool = True,
+    ) -> None:
+        self.model_path = model_path or os.environ.get("VISION_MODEL_PATH")
+        self.fallback_to_opencv = fallback_to_opencv
+        self._model = None
+        self._fallback = OpenCVContourDetector()
+
+    def _load_model(self):
+        if self._model is not None:
+            return self._model
+        if not self.model_path:
+            raise RuntimeError(
+                "VISION_MODEL_PATH is not configured for OmniParserDetector."
+            )
+        from ultralytics import YOLO  # type: ignore[import-not-found]
+
+        self._model = YOLO(self.model_path)
+        return self._model
+
+    def detect(self, image: Image.Image) -> list[DetectedElement]:
+        if not self.model_path:
+            if self.fallback_to_opencv:
+                return self._fallback.detect(image)
+            raise RuntimeError(
+                "VISION_MODEL_PATH is not configured for OmniParserDetector."
+            )
+
+        model = self._load_model()
+        predictions = model.predict(image, verbose=False)
+        elements: list[DetectedElement] = []
+
+        for result in predictions:
+            boxes = getattr(result, "boxes", None)
+            if boxes is None:
+                continue
+            for idx, box in enumerate(boxes):
+                x1, y1, x2, y2 = box.xyxy[0].tolist()
+                conf = float(box.conf[0].item())
+                elements.append(
+                    DetectedElement(
+                        id=f"omni-{idx}",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(x1),
+                            y=float(y1),
+                            width=max(0.0, float(x2 - x1)),
+                            height=max(0.0, float(y2 - y1)),
+                        ),
+                        confidence=min(1.0, max(0.0, conf)),
+                    )
+                )
+
+        return elements

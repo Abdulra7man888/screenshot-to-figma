@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from io import BytesIO
+from typing import Optional
+
+from PIL import Image
+
+from vision_pipeline.color_sampler import (
+    sample_canvas_background,
+    sample_region_colors,
+)
+from vision_pipeline.detector import ElementDetector, OpenCVContourDetector
+from vision_pipeline.models import DetectedElement, VisionExtractionResult
+from vision_pipeline.nms import build_containment_tree, class_aware_nms
+from vision_pipeline.ocr import MockOCREngine, OCREngine
+
+
+class VisionPipeline:
+    """
+    End-to-end screenshot extraction orchestrator:
+    image decoding -> element detection -> OCR -> class-aware NMS ->
+    color sampling -> spatial containment hierarchy.
+    """
+
+    def __init__(
+        self,
+        detector: Optional[ElementDetector] = None,
+        ocr_engine: Optional[OCREngine] = None,
+        nms_iou_threshold: float = 0.5,
+        containment_threshold: float = 0.85,
+    ) -> None:
+        self.detector = detector or OpenCVContourDetector()
+        self.ocr_engine = ocr_engine or MockOCREngine()
+        self.nms_iou_threshold = nms_iou_threshold
+        self.containment_threshold = containment_threshold
+
+    def extract(self, image_bytes: bytes) -> VisionExtractionResult:
+        if not image_bytes:
+            raise ValueError("image_bytes must not be empty.")
+
+        image = Image.open(BytesIO(image_bytes)).convert("RGB")
+        width, height = image.size
+        canvas_bg = sample_canvas_background(image)
+
+        detected = self.detector.detect(image)
+        ocr_regions = self.ocr_engine.extract_text(image)
+
+        ocr_elements = [
+            DetectedElement(
+                id=f"ocr-{idx}",
+                kind="TEXT",
+                bounds=region.bounds,
+                confidence=region.confidence,
+                text=region.text,
+            )
+            for idx, region in enumerate(ocr_regions)
+        ]
+
+        merged = class_aware_nms(
+            [*detected, *ocr_elements],
+            iou_threshold=self.nms_iou_threshold,
+        )
+
+        colored = [
+            el.model_copy(
+                update={"colors": sample_region_colors(image, el.bounds)}
+            )
+            for el in merged
+        ]
+
+        hierarchy, root_ids = build_containment_tree(
+            colored,
+            containment_threshold=self.containment_threshold,
+        )
+
+        return VisionExtractionResult(
+            image_width=width,
+            image_height=height,
+            canvas_background_hex=canvas_bg,
+            elements=hierarchy,
+            ocr_regions=ocr_regions,
+            root_element_ids=root_ids,
+        )

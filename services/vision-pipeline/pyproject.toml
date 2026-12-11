@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vision-pipeline"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.9.0",
+    "pillow>=10.4.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+opencv = [
+    "opencv-python-headless>=4.10.0",
+]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["vision_pipeline*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
