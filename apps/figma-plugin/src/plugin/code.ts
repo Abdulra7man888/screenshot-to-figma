@@ -1,8 +1,24 @@
-figma.showUI(__html__, { width: 400, height: 520 });
+import type { PluginToUIMessage, UIToPluginMessage } from "../shared/messages";
+import { renderDesignDocument } from "./renderer";
 
-figma.ui.onmessage = async (msg: { type: string; payload?: unknown }) => {
+figma.showUI(__html__, { width: 420, height: 560, themeColors: true });
+
+function sendToUI(message: PluginToUIMessage): void {
+  figma.ui.postMessage(message);
+}
+
+figma.ui.onmessage = async (msg: UIToPluginMessage) => {
+  if (!msg || typeof msg !== "object") return;
+
   if (msg.type === "RENDER_IR") {
-    // Phase 1: Chunked node renderer + font preloader
-    figma.notify("IR renderer skeleton ready for Phase 1 implementation.");
+    try {
+      await renderDesignDocument(msg.payload, sendToUI);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unknown rendering error";
+      sendToUI({ type: "ERROR", message });
+    }
+  } else if (msg.type === "CANCEL") {
+    figma.closePlugin();
   }
 };
