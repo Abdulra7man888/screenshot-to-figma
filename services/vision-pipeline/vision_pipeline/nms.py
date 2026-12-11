@@ -56,10 +56,25 @@ def class_aware_nms(
         )
         selected: list[DetectedElement] = []
         for candidate in candidates:
-            if all(
-                compute_iou(candidate.bounds, existing.bounds) < iou_threshold
-                for existing in selected
-            ):
+            suppressed = False
+            for existing in selected:
+                iou = compute_iou(candidate.bounds, existing.bounds)
+                if iou >= iou_threshold:
+                    # Preserve progress bar accent fills nested inside wider tracks
+                    if candidate.bounds.height <= 16.0 and existing.bounds.height <= 16.0:
+                        cand_in_exist = (
+                            containment_ratio(candidate.bounds, existing.bounds) >= 0.85
+                            and candidate.bounds.width <= existing.bounds.width * 0.92
+                        )
+                        exist_in_cand = (
+                            containment_ratio(existing.bounds, candidate.bounds) >= 0.85
+                            and existing.bounds.width <= candidate.bounds.width * 0.92
+                        )
+                        if cand_in_exist or exist_in_cand:
+                            continue
+                    suppressed = True
+                    break
+            if not suppressed:
                 selected.append(candidate)
         kept.extend(selected)
 
@@ -68,7 +83,7 @@ def class_aware_nms(
 
 
 _LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE", "CHART"})
-_ENCLOSING_PARENT_KINDS = frozenset({"CONTAINER", "BUTTON"})
+_ENCLOSING_PARENT_KINDS = frozenset({"CONTAINER", "BUTTON", "INPUT"})
 _RELAXED_CHILD_KINDS = frozenset({"TEXT", "ICON"})
 
 

@@ -196,6 +196,354 @@ def _classify_box(
     return "CONTAINER"
 
 
+def _is_bordered_input(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> bool:
+    """
+    Detect bordered input fields / search bars (28 <= h <= 56, aspect >= 2.5)
+    with a distinct 1-2px perimeter border and an interior fill close to the
+    surrounding surface (distinguishing inputs from solid high-contrast CTA buttons).
+    """
+    img_h, img_w = arr.shape[:2]
+    if not (28 <= h <= 56):
+        return False
+    if w / max(float(h), 1.0) < 2.5:
+        return False
+    if w > int(img_w * 0.78):
+        return False
+    if w < 10 or h < 10:
+        return False
+
+    patch = arr[y : y + h, x : x + w].astype(np.float32)
+    inner = patch[3:-3, 3:-3]
+    if inner.size == 0:
+        return False
+
+    inner_flat = inner.reshape(-1, 3)
+    inner_med = np.median(inner_flat, axis=0)
+    # Interior must be mostly uniform fill (allowing placeholder text/icon)
+    inner_uniform = float(
+        np.mean(np.linalg.norm(inner_flat - inner_med, axis=1) <= 22.0)
+    )
+    if inner_uniform < 0.60:
+        return False
+
+    # Outer 2px border must contrast against the interior fill
+    b = 2
+    border = np.concatenate(
+        [
+            patch[:b, :, :].reshape(-1, 3),
+            patch[-b:, :, :].reshape(-1, 3),
+            patch[:, :b, :].reshape(-1, 3),
+            patch[:, -b:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    border_distinct = float(
+        np.mean(np.linalg.norm(border - inner_med, axis=1) >= 12.0)
+    )
+    if border_distinct < 0.45:
+        return False
+
+    # Interior fill should be close to the surrounding card/canvas background
+    # (unlike a bold solid CTA button)
+    ext_parts: list[np.ndarray] = []
+    if y >= 2:
+        ext_parts.append(arr[y - 2 : y, x : x + w].reshape(-1, 3))
+    if y + h + 2 <= img_h:
+        ext_parts.append(arr[y + h : y + h + 2, x : x + w].reshape(-1, 3))
+    if x >= 2:
+        ext_parts.append(arr[y : y + h, x - 2 : x].reshape(-1, 3))
+    if x + w + 2 <= img_w:
+        ext_parts.append(arr[y : y + h, x + w : x + w + 2].reshape(-1, 3))
+    non_empty = [p for p in ext_parts if p.size > 0]
+    if non_empty:
+        ext_med = np.median(
+            np.concatenate(non_empty, axis=0).astype(np.float32), axis=0
+        )
+        if float(np.linalg.norm(inner_med - ext_med)) > 48.0:
+            return False
+
+    return True
+
+
+def _extract_divider_lines(arr: np.ndarray) -> list[DetectedElement]:
+    """
+    Detect thin 1px-3px horizontal (width >= 60) and vertical (height >= 60)
+    divider lines using directional morphological opening on subtle luminance/RGB
+    gradients, capturing table row separators, header borders, and sidebar dividers.
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    h, w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    dividers: list[DetectedElement] = []
+    idx = 0
+
+    # Horizontal divider lines: thin 1-3px stripe contrasting with both above & below
+    if h >= 8 and w >= 60:
+        h_mask = np.zeros((h, w), dtype=np.uint8)
+        diff_up2 = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2) >= 8.0
+        diff_dn2 = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2) >= 8.0
+        h_mask[2:-2, :] = np.where(diff_up2 & diff_dn2, 255, 0).astype(np.uint8)
+
+        h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
+        h_opened = cv2.morphologyEx(h_mask, cv2.MORPH_OPEN, h_kernel)
+        # Bridge 1-3px crossings where a vertical divider intersects a horizontal divider
+        h_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
+        h_joined = cv2.morphologyEx(h_opened, cv2.MORPH_CLOSE, h_bridge)
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(h_joined)
+        for label in range(1, num_labels):
+            lx = int(stats[label, cv2.CC_STAT_LEFT])
+            ly = int(stats[label, cv2.CC_STAT_TOP])
+            lw = int(stats[label, cv2.CC_STAT_WIDTH])
+            lh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            if 1 <= lh <= 3 and lw >= 60:
+                dividers.append(
+                    DetectedElement(
+                        id=f"div-{idx}",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(lx),
+                            y=float(ly),
+                            width=float(lw),
+                            height=float(lh),
+                        ),
+                        confidence=0.82,
+                        corner_radius=None,
+                    )
+                )
+                idx += 1
+
+    # Vertical divider lines: thin 1-3px stripe contrasting with both left & right
+    if w >= 8 and h >= 60:
+        v_mask = np.zeros((h, w), dtype=np.uint8)
+        diff_l2 = np.max(np.abs(farr[:, 2:-2] - farr[:, :-4]), axis=2) >= 8.0
+        diff_r2 = np.max(np.abs(farr[:, 2:-2] - farr[:, 4:]), axis=2) >= 8.0
+        v_mask[:, 2:-2] = np.where(diff_l2 & diff_r2, 255, 0).astype(np.uint8)
+
+        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
+        v_opened = cv2.morphologyEx(v_mask, cv2.MORPH_OPEN, v_kernel)
+        # Bridge 1-3px crossings where a horizontal divider intersects a vertical divider
+        v_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
+        v_joined = cv2.morphologyEx(v_opened, cv2.MORPH_CLOSE, v_bridge)
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(v_joined)
+        for label in range(1, num_labels):
+            lx = int(stats[label, cv2.CC_STAT_LEFT])
+            ly = int(stats[label, cv2.CC_STAT_TOP])
+            lw = int(stats[label, cv2.CC_STAT_WIDTH])
+            lh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            if 1 <= lw <= 3 and lh >= 60:
+                dividers.append(
+                    DetectedElement(
+                        id=f"div-{idx}",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(lx),
+                            y=float(ly),
+                            width=float(lw),
+                            height=float(lh),
+                        ),
+                        confidence=0.82,
+                        corner_radius=None,
+                    )
+                )
+                idx += 1
+
+    return dividers
+
+
+def _sample_exterior_ring_median(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> Optional[np.ndarray]:
+    img_h, img_w = arr.shape[:2]
+    parts: list[np.ndarray] = []
+    if y >= 2:
+        parts.append(arr[y - 2 : y, x : x + w].reshape(-1, 3))
+    if y + h + 2 <= img_h:
+        parts.append(arr[y + h : y + h + 2, x : x + w].reshape(-1, 3))
+    if x >= 2:
+        parts.append(arr[y : y + h, x - 2 : x].reshape(-1, 3))
+    if x + w + 2 <= img_w:
+        parts.append(arr[y : y + h, x + w : x + w + 2].reshape(-1, 3))
+    non_empty = [p for p in parts if p.size > 0]
+    if not non_empty:
+        return None
+    return np.median(np.concatenate(non_empty, axis=0).astype(np.float32), axis=0)
+
+
+def _extract_filled_primitives(
+    arr: np.ndarray,
+    canvas_bg_rgb: tuple[int, int, int],
+) -> list[DetectedElement]:
+    """
+    Detect filled progress bars & neutral tracks (4 <= h <= 16, w >= 24, aspect >= 3.0),
+    rounded status pills / badges / primary buttons (16 <= h <= 44, w >= 36),
+    and subtle bordered input fields / search bars (28 <= h <= 56, aspect >= 2.5).
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    h, w = arr.shape[:2]
+    canvas_area = float(w * h)
+    farr = arr.astype(np.float32)
+    bg_arr = np.array(canvas_bg_rgb, dtype=np.float32)
+
+    primitives: list[DetectedElement] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    idx = 0
+
+    def _add_primitive(
+        x: int,
+        y: int,
+        bw: int,
+        bh: int,
+        kind: ElementKind,
+        radius: Optional[float],
+        conf: float = 0.86,
+    ) -> None:
+        nonlocal idx
+        key = (x, y, bw, bh)
+        if key in seen:
+            return
+        seen.add(key)
+        primitives.append(
+            DetectedElement(
+                id=f"prim-{idx}",
+                kind=kind,
+                bounds=BoundingBox(
+                    x=float(x), y=float(y), width=float(bw), height=float(bh)
+                ),
+                confidence=conf,
+                corner_radius=radius,
+            )
+        )
+        idx += 1
+
+    # Pass 1: High-chroma accent mask (progress bar fills, colored pills, CTA buttons)
+    chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
+    dist_canvas = np.max(np.abs(farr - bg_arr), axis=2)
+    chroma_mask = np.where((chroma >= 24.0) & (dist_canvas >= 16.0), 255, 0).astype(
+        np.uint8
+    )
+
+    contours, _ = cv2.findContours(
+        chroma_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+    )
+    for contour in contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < 24 or bh < 4 or (bw * bh) >= canvas_area * 0.25:
+            continue
+        aspect = bw / max(float(bh), 1.0)
+        area = float(cv2.contourArea(contour))
+        fill_ratio = area / max(float(bw * bh), 1.0)
+
+        # Progress bar accent fill
+        if 4 <= bh <= 16 and bw >= 24 and aspect >= 3.0 and fill_ratio >= 0.65:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is None or float(np.linalg.norm(med - ext_med)) >= 14.0:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 28.0)) >= 0.70:
+                    _add_primitive(
+                        x, y, bw, bh, "CONTAINER", round(bh / 2.0, 2), conf=0.88
+                    )
+            continue
+
+        # Colored status pill / badge / primary button
+        if 16 <= bh <= 44 and bw >= 36 and aspect >= 1.2 and fill_ratio >= 0.68:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+                # Allow inner text strokes while ensuring a uniform pill surface
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.52:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+                    radius = est_r if est_r > 0 else round(bh / 2.0, 2)
+                    _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.86)
+
+    # Pass 2: Low-threshold edge contours for neutral progress tracks, neutral pills,
+    # and subtle 1px-bordered input fields / search bars
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 10, 30)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    edge_contours, _ = cv2.findContours(
+        closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    for contour in edge_contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < 24 or bh < 4 or (bw * bh) >= canvas_area * 0.25:
+            continue
+        aspect = bw / max(float(bh), 1.0)
+
+        # Progress bar track (neutral gray or 2-tone track + fill bar)
+        if 4 <= bh <= 16 and bw >= 24 and aspect >= 3.0:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None:
+                fg_ratio = float(
+                    np.mean(np.linalg.norm(patch - ext_med, axis=1) >= 10.0)
+                )
+                if fg_ratio >= 0.70:
+                    _add_primitive(
+                        x, y, bw, bh, "CONTAINER", round(bh / 2.0, 2), conf=0.84
+                    )
+            continue
+
+        # Subtle bordered input field / search bar
+        if 28 <= bh <= 56 and aspect >= 2.5 and _is_bordered_input(arr, x, y, bw, bh):
+            est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+            _add_primitive(
+                x, y, bw, bh, "INPUT", est_r if est_r > 0 else None, conf=0.87
+            )
+            continue
+
+        # Neutral filled status pill / badge (e.g. subtle gray badge on white/dark card)
+        if 16 <= bh <= 44 and bw >= 36 and aspect >= 1.2:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)) >= 0.55:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+                    radius = est_r if est_r > 0 else round(bh / 2.0, 2)
+                    _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.84)
+
+    return primitives
+
+
+def _divider_on_box_perimeter(
+    div_box: BoundingBox,
+    boxes: list[BoundingBox],
+    tol: float = 3.0,
+) -> bool:
+    """Return True if a candidate divider line lies flush on a detected box border."""
+    is_horiz = div_box.height <= 3.0
+    for box in boxes:
+        if box.width <= 3.0 or box.height <= 3.0:
+            continue
+        if is_horiz:
+            near_top = abs(div_box.y - box.y) <= tol
+            near_bot = abs(div_box.y2 - box.y2) <= tol
+            if (near_top or near_bot) and div_box.x >= box.x - tol and div_box.x2 <= box.x2 + tol:
+                return True
+        else:
+            near_left = abs(div_box.x - box.x) <= tol
+            near_right = abs(div_box.x2 - box.x2) <= tol
+            if (near_left or near_right) and div_box.y >= box.y - tol and div_box.y2 <= box.y2 + tol:
+                return True
+    return False
+
+
 def _extract_boxes_opencv(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
     import cv2  # type: ignore[import-not-found]
 
@@ -317,6 +665,8 @@ class OpenCVContourDetector(ElementDetector):
 
             patch = arr[y : y + h, x : x + w]
             kind = _classify_box(float(w), float(h), canvas_area, patch)
+            if kind == "BUTTON" and _is_bordered_input(arr, x, y, w, h):
+                kind = "INPUT"
             if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
                 radius = float(min(w, h)) / 2.0
             else:
@@ -336,6 +686,57 @@ class OpenCVContourDetector(ElementDetector):
                     corner_radius=radius if radius > 0 else None,
                 )
             )
+
+        # Merge dedicated 1px divider lines and filled primitives (progress bars,
+        # status pills, and subtle bordered input fields) when OpenCV is available.
+        try:
+            border_pixels = np.concatenate(
+                [
+                    arr[:3, :, :].reshape(-1, 3),
+                    arr[-3:, :, :].reshape(-1, 3),
+                    arr[:, :3, :].reshape(-1, 3),
+                    arr[:, -3:, :].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+            bg_med = np.median(border_pixels.astype(np.float32), axis=0)
+            canvas_bg_rgb = (
+                int(round(bg_med[0])),
+                int(round(bg_med[1])),
+                int(round(bg_med[2])),
+            )
+            primitives = _extract_filled_primitives(arr, canvas_bg_rgb)
+            dividers = _extract_divider_lines(arr)
+        except ImportError:
+            primitives = []
+            dividers = []
+
+        # Avoid duplicating contour boxes that already match a primitive closely
+        existing_boxes = [el.bounds for el in elements]
+        for prim in primitives:
+            dup = False
+            for el in elements:
+                ix1 = max(prim.bounds.x, el.bounds.x)
+                iy1 = max(prim.bounds.y, el.bounds.y)
+                ix2 = min(prim.bounds.x2, el.bounds.x2)
+                iy2 = min(prim.bounds.y2, el.bounds.y2)
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    union = prim.bounds.area + el.bounds.area - inter
+                    if union > 0 and (inter / union) >= 0.75:
+                        # Prefer INPUT classification when a bordered input matched a BUTTON
+                        if prim.kind == "INPUT" and el.kind == "BUTTON":
+                            el.kind = "INPUT"
+                        dup = True
+                        break
+            if not dup:
+                elements.append(prim)
+                existing_boxes.append(prim.bounds)
+
+        # Keep divider lines that are not redundant perimeter borders of detected boxes
+        for div in dividers:
+            if not _divider_on_box_perimeter(div.bounds, existing_boxes):
+                elements.append(div)
 
         return elements
 

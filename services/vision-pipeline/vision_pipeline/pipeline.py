@@ -19,7 +19,11 @@ from vision_pipeline.models import (
     OCRRegion,
     VisionExtractionResult,
 )
-from vision_pipeline.nms import build_containment_tree, class_aware_nms
+from vision_pipeline.nms import (
+    build_containment_tree,
+    class_aware_nms,
+    compute_iou,
+)
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
 from vision_pipeline.vectorizer import vectorize_chart, vectorize_icon
 
@@ -123,9 +127,19 @@ class VisionPipeline:
 
         # Guard against turning text-heavy cards/tables into IMAGE or CHART nodes:
         # demote boxes containing a dense grid of OCR text back to CONTAINER
-        # so all inner text remains editable.
+        # so all inner text remains editable. Also drop thin bar primitives that
+        # directly coincide with an OCR text line.
         reconciled_detected: list[DetectedElement] = []
         for el in detected:
+            if (
+                el.kind == "CONTAINER"
+                and el.bounds.height <= 16.0
+                and any(
+                    compute_iou(el.bounds, reg.bounds) >= 0.65
+                    for reg in ocr_regions
+                )
+            ):
+                continue
             if (
                 el.kind in ("IMAGE", "CHART")
                 and _count_ocr_centers_inside(el.bounds, ocr_regions)

@@ -288,14 +288,60 @@ def infer_auto_layout(
     return AutoLayoutProps(layout_mode="NONE", padding=padding)
 
 
+def _is_horizontal_divider(node: SolvedNode) -> bool:
+    return (
+        node.kind == "FRAME"
+        and node.bounds.height <= 3.0
+        and node.bounds.width >= 60.0
+    )
+
+
+def _horizontal_band_layout(
+    wrapper_bounds: BoundingBox,
+    band_boxes: Sequence[BoundingBox],
+) -> AutoLayoutProps:
+    """Build a HORIZONTAL AutoLayoutProps for a verified left-to-right row band."""
+    layout = infer_auto_layout(wrapper_bounds, band_boxes)
+    if layout.layout_mode == "HORIZONTAL":
+        return layout
+    padding = _compute_padding(wrapper_bounds, band_boxes)
+    gaps = [
+        max(0.0, band_boxes[i + 1].x - band_boxes[i].x2)
+        for i in range(len(band_boxes) - 1)
+    ]
+    primary = _infer_primary_alignment(
+        wrapper_bounds.width,
+        padding.left,
+        padding.right,
+        gaps,
+        [b.width for b in band_boxes],
+    )
+    counter = _infer_counter_alignment(
+        wrapper_bounds.y,
+        wrapper_bounds.y2,
+        [b.y for b in band_boxes],
+        [b.y2 for b in band_boxes],
+    )
+    spacing = 0.0 if primary == "SPACE_BETWEEN" else round(float(median(gaps)), 2)
+    return AutoLayoutProps(
+        layout_mode="HORIZONTAL",
+        primary_axis_align_items=primary,
+        counter_axis_align_items=counter,
+        item_spacing=spacing,
+        padding=padding,
+    )
+
+
 def _group_mixed_rows(
     parent_id: str,
     children: list[SolvedNode],
 ) -> list[SolvedNode]:
     """
     When a container holds a mix of horizontally-aligned items and vertically-stacked
-    items (e.g., a header row above a column of cards), synthesize intermediate
-    HORIZONTAL Auto Layout wrapper frames around multi-item horizontal bands.
+    items (e.g., a header row above a column of cards, or a multi-row, multi-column
+    table card with avatars, text, pills, progress bars, and divider lines),
+    synthesize intermediate HORIZONTAL Auto Layout wrapper frames around multi-item
+    horizontal bands so the parent stacks cleanly as a VERTICAL Auto Layout frame.
     """
     if len(children) < 3:
         return children
@@ -311,13 +357,37 @@ def _group_mixed_rows(
     bands: list[list[SolvedNode]] = []
 
     for node in ordered:
+        # Keep horizontal divider lines in their own standalone vertical band
+        if _is_horizontal_divider(node):
+            bands.append([node])
+            continue
+
         placed = False
         for band in bands:
+            if len(band) == 1 and _is_horizontal_divider(band[0]):
+                continue
+            # Ensure horizontal non-overlap with existing items in the band so
+            # distinct stacked rows never merge into the same horizontal band.
+            if any(
+                node.bounds.x < item.bounds.x2 - 4.0
+                and item.bounds.x < node.bounds.x2 - 4.0
+                for item in band
+            ):
+                continue
+
             band_y1 = min(item.bounds.y for item in band)
             band_y2 = max(item.bounds.y2 for item in band)
+            band_h = band_y2 - band_y1
+            band_cy = (band_y1 + band_y2) / 2.0
             overlap = min(band_y2, node.bounds.y2) - max(band_y1, node.bounds.y)
-            min_h = min(band_y2 - band_y1, node.bounds.height)
-            if min_h > 0 and overlap >= min_h * 0.3:
+            min_h = min(band_h, node.bounds.height)
+
+            same_vertical_band = (
+                (min_h > 0 and overlap >= min_h * 0.3)
+                or (band_y1 - 2.0 <= node.bounds.cy <= band_y2 + 2.0)
+                or (abs(node.bounds.cy - band_cy) <= max(8.0, band_h * 0.45))
+            )
+            if same_vertical_band:
                 band.append(node)
                 placed = True
                 break
@@ -327,6 +397,9 @@ def _group_mixed_rows(
     if len(bands) < 2 or not any(len(band) >= 2 for band in bands):
         return children
 
+    # Order bands top-to-bottom so divider lines stay interleaved between rows
+    bands.sort(key=lambda b: (min(n.bounds.y for n in b), min(n.bounds.x for n in b)))
+
     grouped: list[SolvedNode] = []
     for idx, band in enumerate(bands):
         if len(band) == 1:
@@ -334,7 +407,10 @@ def _group_mixed_rows(
             continue
         band_sorted = sorted(band, key=lambda n: (n.bounds.x, n.bounds.y))
         band_boxes = [n.bounds for n in band_sorted]
-        if not _is_horizontal_row(band_boxes):
+        if any(
+            band_boxes[i + 1].x < band_boxes[i].x2 - 4.0
+            for i in range(len(band_boxes) - 1)
+        ):
             return children
 
         min_x = min(b.x for b in band_boxes)
@@ -347,7 +423,7 @@ def _group_mixed_rows(
             width=max(0.0, max_x2 - min_x),
             height=max(0.0, max_y2 - min_y),
         )
-        wrapper_layout = infer_auto_layout(wrapper_bounds, band_boxes)
+        wrapper_layout = _horizontal_band_layout(wrapper_bounds, band_boxes)
         grouped.append(
             SolvedNode(
                 id=f"{parent_id}-row-{idx}",

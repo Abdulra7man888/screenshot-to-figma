@@ -157,3 +157,134 @@ def test_layout_mode_none_sorts_children_back_to_front_z_order() -> None:
         "coin-icon",
         "title-text",
     ]
+
+
+def test_multi_row_multi_column_table_card_groups_into_vertical_stack_of_horizontal_rows() -> None:
+    # Table card with header row + 3 data rows (24px avatar, 14px text, 22px pill,
+    # 8px progress bar) separated by 1px horizontal divider lines.
+    elements: list[DetectedElement] = [
+        DetectedElement(
+            id="table-card",
+            kind="CONTAINER",
+            bounds=BoundingBox(x=20, y=20, width=760, height=260),
+            confidence=0.95,
+            children_ids=[],
+        ),
+        # Header row (y=40..54)
+        DetectedElement(
+            id="hdr-project",
+            kind="TEXT",
+            bounds=BoundingBox(x=40, y=40, width=100, height=14),
+            confidence=0.98,
+            text="Project",
+            parent_id="table-card",
+        ),
+        DetectedElement(
+            id="hdr-status",
+            kind="TEXT",
+            bounds=BoundingBox(x=340, y=40, width=80, height=14),
+            confidence=0.98,
+            text="Status",
+            parent_id="table-card",
+        ),
+        DetectedElement(
+            id="hdr-progress",
+            kind="TEXT",
+            bounds=BoundingBox(x=520, y=40, width=90, height=14),
+            confidence=0.98,
+            text="Progress",
+            parent_id="table-card",
+        ),
+        DetectedElement(
+            id="div-0",
+            kind="CONTAINER",
+            bounds=BoundingBox(x=40, y=64, width=720, height=1),
+            confidence=0.85,
+            parent_id="table-card",
+        ),
+    ]
+
+    row_ys = [78, 134, 190]
+    for r_idx, ry in enumerate(row_ys, start=1):
+        elements.extend(
+            [
+                # 24px avatar
+                DetectedElement(
+                    id=f"row{r_idx}-avatar",
+                    kind="IMAGE",
+                    bounds=BoundingBox(x=40, y=ry, width=24, height=24),
+                    confidence=0.92,
+                    parent_id="table-card",
+                ),
+                # 14px project name text
+                DetectedElement(
+                    id=f"row{r_idx}-name",
+                    kind="TEXT",
+                    bounds=BoundingBox(x=76, y=ry + 5, width=160, height=14),
+                    confidence=0.97,
+                    text=f"Project {r_idx}",
+                    parent_id="table-card",
+                ),
+                # 22px status pill
+                DetectedElement(
+                    id=f"row{r_idx}-pill",
+                    kind="BUTTON",
+                    bounds=BoundingBox(x=340, y=ry + 1, width=84, height=22),
+                    confidence=0.91,
+                    parent_id="table-card",
+                ),
+                # 8px progress bar
+                DetectedElement(
+                    id=f"row{r_idx}-bar",
+                    kind="CONTAINER",
+                    bounds=BoundingBox(x=520, y=ry + 8, width=180, height=8),
+                    confidence=0.88,
+                    parent_id="table-card",
+                ),
+            ]
+        )
+        if r_idx < len(row_ys):
+            elements.append(
+                DetectedElement(
+                    id=f"div-{r_idx}",
+                    kind="CONTAINER",
+                    bounds=BoundingBox(x=40, y=ry + 40, width=720, height=1),
+                    confidence=0.85,
+                    parent_id="table-card",
+                )
+            )
+
+    elements[0].children_ids = [el.id for el in elements[1:]]
+
+    extraction = VisionExtractionResult(
+        image_width=800,
+        image_height=320,
+        canvas_background_hex="#F8FAFC",
+        elements=elements,
+        root_element_ids=["table-card"],
+    )
+
+    root = solve_layout_tree(extraction)
+    table_card = root.children[0]
+    assert table_card.id == "table-card"
+    assert table_card.auto_layout is not None
+    assert table_card.auto_layout.layout_mode == "VERTICAL"
+
+    # 4 horizontal rows (header + 3 data rows) + 3 divider lines = 7 children
+    assert len(table_card.children) == 7
+    row_frames = [c for c in table_card.children if c.synthetic]
+    dividers = [c for c in table_card.children if c.id.startswith("div-")]
+    assert len(row_frames) == 4
+    assert len(dividers) == 3
+
+    for row in row_frames:
+        assert row.auto_layout is not None
+        assert row.auto_layout.layout_mode == "HORIZONTAL"
+
+    # First data row preserves left-to-right column order: avatar -> name -> pill -> bar
+    assert [c.id for c in row_frames[1].children] == [
+        "row1-avatar",
+        "row1-name",
+        "row1-pill",
+        "row1-bar",
+    ]
