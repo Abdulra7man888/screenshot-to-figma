@@ -7,9 +7,21 @@ on:
     branches: [main]
 
 jobs:
-  verify:
+  ir-schema:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/ir-schema
     steps:
       - uses: actions/checkout@v4
-      - name: Placeholder CI Check
-        run: echo "CI pipeline ready for Phase 0 checks"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: packages/ir-schema/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build IR schema
+        run: npm run build
+      - name: Run unit tests
+        run: npm test
