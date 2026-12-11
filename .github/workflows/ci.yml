@@ -88,3 +88,20 @@ jobs:
         run: pip install -e ".[opencv,dev]"
       - name: Run pytest
         run: pytest -v
+
+  layout-solver:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/layout-solver
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: services/layout-solver/pyproject.toml
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Run pytest
+        run: pytest -v
