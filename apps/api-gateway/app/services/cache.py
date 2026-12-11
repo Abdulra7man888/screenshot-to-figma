@@ -53,7 +53,10 @@ class InMemoryIRCache(IRCache):
         ttl_seconds: int = 86400,
     ) -> None:
         expires_at = time.monotonic() + ttl_seconds
-        self._store[image_hash] = (document.model_dump_json(), expires_at)
+        self._store[image_hash] = (
+            document.model_dump_json(exclude_none=True),
+            expires_at,
+        )
 
 
 class RedisIRCache(IRCache):
@@ -82,7 +85,7 @@ class RedisIRCache(IRCache):
         await self._redis.setex(
             self._key(image_hash),
             ttl_seconds,
-            document.model_dump_json(),
+            document.model_dump_json(exclude_none=True),
         )
 
     async def close(self) -> None:

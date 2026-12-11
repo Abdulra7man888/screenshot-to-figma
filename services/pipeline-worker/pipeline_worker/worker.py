@@ -72,6 +72,11 @@ class PipelineWorker:
                 )
 
             validated_doc = DesignDocument.model_validate(result.ir_doc)
+            clean_ir_dict = validated_doc.model_dump(
+                mode="json", exclude_none=True
+            )
+            validated_doc = DesignDocument.model_validate(clean_ir_dict)
+            result = result.model_copy(update={"ir_doc": clean_ir_dict})
             await self.cache.set(
                 image_hash,
                 validated_doc,

@@ -72,7 +72,7 @@ async def test_cache_miss_enqueues_job_and_supports_status_polling(
     payload = create_resp.json()
     assert payload["status"] == "QUEUED"
     assert payload["cached"] is False
-    assert payload["result"] is None
+    assert "result" not in payload
     assert payload["image_hash"] == compute_image_sha256(FAKE_PNG_BYTES)
     assert len(memory_queue.enqueued_messages) == 1
 
@@ -143,6 +143,50 @@ async def test_get_unknown_job_returns_404(
 ) -> None:
     resp = await async_client.get("/v1/jobs/does-not-exist")
     assert resp.status_code == 404
+
+
+def _assert_no_null_values(obj: object, path: str = "root") -> None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            assert value is not None, f"Unexpected null value at {path}.{key}"
+            _assert_no_null_values(value, f"{path}.{key}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            assert item is not None, f"Unexpected null item at {path}[{idx}]"
+            _assert_no_null_values(item, f"{path}[{idx}]")
+
+
+async def test_job_result_excludes_null_optional_fields(
+    async_client: httpx.AsyncClient,
+    memory_queue: InMemoryJobQueue,
+    sample_ir_document: DesignDocument,
+) -> None:
+    create_resp = await async_client.post(
+        "/v1/jobs",
+        files={"file": ("no-nulls.png", FAKE_PNG_BYTES, "image/png")},
+    )
+    assert create_resp.status_code == 202
+    job_id = create_resp.json()["job_id"]
+
+    await memory_queue.publish_progress(
+        ProgressEvent(
+            job_id=job_id,
+            status=JobStatus.COMPLETED,
+            percent=100,
+            stage="Completed",
+        ),
+        result=sample_ir_document,
+    )
+
+    resp = await async_client.get(f"/v1/jobs/{job_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    _assert_no_null_values(body)
+
+    result = body["result"]
+    assert "scaleFactor" not in result["canvas"]
+    assert "rotation" not in result["root"]
+    assert "layoutPositioning" not in result["root"]
 
 
 def test_websocket_streams_progress_until_completed(

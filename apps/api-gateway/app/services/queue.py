@@ -244,11 +244,11 @@ class RedisStreamsJobQueue(JobQueue):
         await self._redis.setex(
             self._state_key(job_id),
             self._state_ttl,
-            record.model_dump_json(),
+            record.model_dump_json(exclude_none=True),
         )
         await self._redis.xadd(
             self._events_stream(job_id),
-            {"payload": initial_event.model_dump_json()},
+            {"payload": initial_event.model_dump_json(exclude_none=True)},
         )
         await self._redis.expire(self._events_stream(job_id), self._state_ttl)
         return record
@@ -281,12 +281,12 @@ class RedisStreamsJobQueue(JobQueue):
             await self._redis.setex(
                 self._state_key(event.job_id),
                 self._state_ttl,
-                updated.model_dump_json(),
+                updated.model_dump_json(exclude_none=True),
             )
 
         await self._redis.xadd(
             self._events_stream(event.job_id),
-            {"payload": event.model_dump_json()},
+            {"payload": event.model_dump_json(exclude_none=True)},
         )
 
     async def subscribe(self, job_id: str) -> AsyncIterator[ProgressEvent]:
