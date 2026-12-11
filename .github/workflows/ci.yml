@@ -105,3 +105,20 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Run pytest
         run: pytest -v
+
+  visual-verifier:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/visual-verifier
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: services/visual-verifier/pyproject.toml
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Run pytest
+        run: pytest -v
