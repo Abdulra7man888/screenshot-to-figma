@@ -155,3 +155,34 @@ def test_openai_vlm_grouper_fallback_and_strict_mode() -> None:
     strict_grouper = OpenAIVLMGrouper(api_key=None, fallback_to_heuristic=False)
     with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
         strict_grouper.group(extraction)
+
+
+def test_compiler_passes_through_card_strokes_and_corner_radius() -> None:
+    extraction = VisionExtractionResult(
+        image_width=400,
+        image_height=240,
+        canvas_background_hex="#F8FAFC",
+        elements=[
+            DetectedElement(
+                id="kpi-card",
+                kind="CONTAINER",
+                bounds=BoundingBox(x=20, y=20, width=360, height=200),
+                confidence=0.95,
+                colors=SampledColors(
+                    background_hex="#FFFFFF",
+                    foreground_hex="#0F172A",
+                    stroke_hex="#E2E8F0",
+                ),
+                stroke_hex="#E2E8F0",
+                corner_radius=12.0,
+            )
+        ],
+        root_element_ids=["kpi-card"],
+    )
+
+    doc = IRCompiler().compile(extraction)
+    card_node = doc["root"]["children"][0]
+    assert card_node["cornerRadius"] == 12.0
+    assert card_node["strokes"] == [
+        {"color": "#E2E8F0", "weight": 1, "align": "INSIDE"}
+    ]

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Any, Optional
 
 import numpy as np
 from PIL import Image
@@ -15,6 +18,13 @@ class OCREngine(ABC):
         """Extract text regions with bounding boxes and confidences from an image."""
 
 
+class NoOpOCR(OCREngine):
+    """Zero-cost OCR fallback when local OCR is disabled or unavailable."""
+
+    def extract_text(self, image: Image.Image) -> list[OCRRegion]:
+        return []
+
+
 class MockOCREngine(OCREngine):
     """Deterministic OCR engine for unit and integration tests."""
 
@@ -23,6 +33,59 @@ class MockOCREngine(OCREngine):
 
     def extract_text(self, image: Image.Image) -> list[OCRRegion]:
         return [region.model_copy(deep=True) for region in self._regions]
+
+
+class RapidOCREngine(OCREngine):
+    """
+    100% local CPU OCR engine backed by `rapidocr-onnxruntime` (lazy-imported).
+    Extracts real text strings, tight bounding boxes, and confidence scores.
+    """
+
+    def __init__(self, client: Optional[Any] = None) -> None:
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+
+            self._client = RapidOCR()
+        return self._client
+
+    def extract_text(self, image: Image.Image) -> list[OCRRegion]:
+        client = self._get_client()
+        arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        raw_result, _elapse = client(arr)
+        if not raw_result:
+            return []
+
+        regions: list[OCRRegion] = []
+        for entry in raw_result:
+            if not entry or len(entry) < 3:
+                continue
+            polygon, text, conf = entry[0], entry[1], entry[2]
+            cleaned = str(text).strip()
+            if not cleaned:
+                continue
+
+            xs = [float(pt[0]) for pt in polygon]
+            ys = [float(pt[1]) for pt in polygon]
+            x1, x2 = min(xs), max(xs)
+            y1, y2 = min(ys), max(ys)
+
+            regions.append(
+                OCRRegion(
+                    text=cleaned,
+                    bounds=BoundingBox(
+                        x=x1,
+                        y=y1,
+                        width=max(0.0, x2 - x1),
+                        height=max(0.0, y2 - y1),
+                    ),
+                    confidence=min(1.0, max(0.0, float(conf))),
+                )
+            )
+
+        return regions
 
 
 class PaddleOCRAdapter(OCREngine):
@@ -76,3 +139,16 @@ class PaddleOCRAdapter(OCREngine):
                 )
 
         return regions
+
+
+def create_default_ocr_engine() -> OCREngine:
+    """
+    Automatically select RapidOCREngine when `SNAPFIGMA_ENABLE_LOCAL_OCR` is
+    enabled (default: true) and `rapidocr_onnxruntime` is installed; otherwise
+    fall back to NoOpOCR for fast/offline unit tests.
+    """
+    enabled = os.environ.get("SNAPFIGMA_ENABLE_LOCAL_OCR", "true").strip().lower()
+    if enabled in ("1", "true", "yes", "on"):
+        if importlib.util.find_spec("rapidocr_onnxruntime") is not None:
+            return RapidOCREngine()
+    return NoOpOCR()

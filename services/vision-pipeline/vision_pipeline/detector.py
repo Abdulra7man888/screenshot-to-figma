@@ -17,10 +17,64 @@ class ElementDetector(ABC):
         """Detect UI elements in the given PIL RGB image."""
 
 
+def _is_high_variance_visual(patch: np.ndarray) -> bool:
+    """
+    Detect charts, avatars, and photos by checking interior color variance and
+    edge density. Solid cards/buttons have low interior variance.
+    """
+    h, w, _ = patch.shape
+    if h < 48 or w < 48:
+        return False
+    inner = patch[4:-4, 4:-4, :].astype(np.float32)
+    if inner.size == 0:
+        return False
+    color_std = float(np.mean(np.std(inner.reshape(-1, 3), axis=0)))
+    dx = np.max(np.abs(np.diff(inner, axis=1)), axis=2)
+    dy = np.max(np.abs(np.diff(inner, axis=0)), axis=2)
+    edge_density = float(np.mean(dx > 20.0) + np.mean(dy > 20.0)) / 2.0
+    return color_std >= 38.0 and edge_density >= 0.08
+
+
+def _estimate_corner_radius(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> float:
+    """
+    Estimate approximate corner radius by inspecting how far along the top-left
+    diagonal pixels match the exterior corner pixel instead of the interior fill.
+    """
+    if w < 16 or h < 16:
+        return 0.0
+    max_r = min(24, w // 4, h // 4)
+    corner_px = arr[y, x].astype(np.float32)
+    inner_px = arr[y + max_r, x + max_r].astype(np.float32)
+    if float(np.linalg.norm(corner_px - inner_px)) < 12.0:
+        return 0.0
+
+    # Walk diagonal from (x, y) inward until pixel departs from exterior corner color
+    diag_steps = 0
+    for d in range(1, max_r):
+        px = arr[y + d, x + d].astype(np.float32)
+        if float(np.linalg.norm(px - corner_px)) < 12.0:
+            diag_steps += 1
+        else:
+            break
+
+    if diag_steps <= 0:
+        return 0.0
+    # For a circle of radius r, diagonal distance from corner to arc is r * (1 - 1/sqrt(2)) ≈ 0.293 * r
+    estimated = diag_steps / 0.293
+    return float(min(max_r, round(estimated / 2.0) * 2.0))
+
+
 def _classify_box(
     width: float,
     height: float,
     canvas_area: float,
+    patch: np.ndarray,
 ) -> ElementKind:
     area = width * height
     aspect = width / max(height, 1.0)
@@ -29,6 +83,8 @@ def _classify_box(
         return "ICON"
     if 24 <= height <= 64 and aspect >= 1.8 and area < canvas_area * 0.25:
         return "BUTTON"
+    if _is_high_variance_visual(patch) and area < canvas_area * 0.6:
+        return "IMAGE"
     return "CONTAINER"
 
 
@@ -36,11 +92,19 @@ def _extract_boxes_opencv(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
     import cv2  # type: ignore[import-not-found]
 
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, 30, 100)
-    contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    # Low Canny thresholds catch subtle light-gray card borders (#E2E8F0 on #F8FAFC)
+    edges = cv2.Canny(gray, 15, 50)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
     boxes: list[tuple[int, int, int, int]] = []
     for contour in contours:
-        x, y, w, h = cv2.boundingRect(contour)
+        peri = cv2.arcLength(contour, True)
+        if peri <= 0:
+            continue
+        approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+        x, y, w, h = cv2.boundingRect(approx)
         boxes.append((int(x), int(y), int(w), int(h)))
     return boxes
 
@@ -48,7 +112,8 @@ def _extract_boxes_opencv(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
 def _extract_boxes_numpy(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
     """
     Pure-NumPy 8-connected edge component extractor used as a deterministic
-    CPU fallback when OpenCV is not installed.
+    CPU fallback when OpenCV is not installed. Threshold > 10 catches subtle
+    light-gray card borders (e.g., #E2E8F0 on #F8FAFC).
     """
     h, w, _ = arr.shape
     farr = arr.astype(np.int16)
@@ -56,8 +121,8 @@ def _extract_boxes_numpy(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
     edge_mask = np.zeros((h, w), dtype=bool)
     dx = np.max(np.abs(farr[:, 1:, :] - farr[:, :-1, :]), axis=2)
     dy = np.max(np.abs(farr[1:, :, :] - farr[:-1, :, :]), axis=2)
-    edge_mask[:, 1:] |= dx > 18
-    edge_mask[1:, :] |= dy > 18
+    edge_mask[:, 1:] |= dx > 10
+    edge_mask[1:, :] |= dy > 10
 
     visited = np.zeros((h, w), dtype=bool)
     ys, xs = np.nonzero(edge_mask)
@@ -101,9 +166,9 @@ def _extract_boxes_numpy(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
 
 class OpenCVContourDetector(ElementDetector):
     """
-    Fast deterministic UI contour detector that works offline/CPU-only and in CI
-    without GPU weights. Uses OpenCV when available, falling back cleanly to a
-    pure-NumPy edge-component extractor.
+    Deterministic UI contour detector that works offline/CPU-only and in CI.
+    Uses OpenCV Canny + morphological closing + approxPolyDP when installed,
+    falling back to pure-NumPy edge-component analysis otherwise.
     """
 
     def __init__(
@@ -142,7 +207,10 @@ class OpenCVContourDetector(ElementDetector):
                 continue
             seen_boxes.add(key)
 
-            kind = _classify_box(float(w), float(h), canvas_area)
+            patch = arr[y : y + h, x : x + w]
+            kind = _classify_box(float(w), float(h), canvas_area, patch)
+            radius = _estimate_corner_radius(arr, x, y, w, h)
+
             elements.append(
                 DetectedElement(
                     id=f"det-{idx}",
@@ -154,6 +222,7 @@ class OpenCVContourDetector(ElementDetector):
                         height=float(h),
                     ),
                     confidence=0.85,
+                    corner_radius=radius if radius > 0 else None,
                 )
             )
 

@@ -105,6 +105,7 @@ class IRCompiler:
             if node.kind == "TEXT":
                 el = node.element
                 font_size = round(max(10.0, min(72.0, node.bounds.height * 0.75)), 2)
+                font_weight = 700 if font_size >= 24 else (600 if font_size >= 18 else 400)
                 color = (
                     el.colors.foreground_hex
                     if el and el.colors
@@ -119,7 +120,7 @@ class IRCompiler:
                     "opacity": 1.0,
                     "characters": (el.text if el and el.text is not None else ""),
                     "fontFamily": "Inter",
-                    "fontWeight": 600 if font_size >= 18 else 400,
+                    "fontWeight": font_weight,
                     "fontSize": font_size,
                     "lineHeight": {"unit": "AUTO"},
                     "color": color,
@@ -171,12 +172,13 @@ class IRCompiler:
             # FRAME
             layout = node.auto_layout
             fills: list[dict[str, Any]] = []
+            bg_hex: Optional[str] = None
             if is_root:
-                fills.append({"type": "SOLID", "color": ext.canvas_background_hex})
+                bg_hex = ext.canvas_background_hex
+                fills.append({"type": "SOLID", "color": bg_hex})
             elif node.element and node.element.colors:
-                fills.append(
-                    {"type": "SOLID", "color": node.element.colors.background_hex}
-                )
+                bg_hex = node.element.colors.background_hex
+                fills.append({"type": "SOLID", "color": bg_hex})
 
             frame_dict: dict[str, Any] = {
                 "id": node.id,
@@ -189,6 +191,22 @@ class IRCompiler:
                 "fills": fills,
                 "children": [compile_node(child) for child in node.children],
             }
+
+            if not is_root and node.element:
+                stroke_hex = node.element.stroke_hex or (
+                    node.element.colors.stroke_hex if node.element.colors else None
+                )
+                if stroke_hex and (bg_hex is None or stroke_hex.upper() != bg_hex.upper()):
+                    frame_dict["strokes"] = [
+                        {"color": stroke_hex, "weight": 1, "align": "INSIDE"}
+                    ]
+                if (
+                    node.element.corner_radius is not None
+                    and node.element.corner_radius > 0
+                ):
+                    frame_dict["cornerRadius"] = round(
+                        float(node.element.corner_radius), 2
+                    )
 
             if layout and layout.layout_mode != "NONE":
                 frame_dict["primaryAxisAlignItems"] = (
