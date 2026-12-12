@@ -410,6 +410,23 @@ function createTextNode(
     ];
   }
 
+  // Apply mixed-color / mixed-weight inline text ranges (e.g. "$1,027 / $1,200"
+  // or "Nov: $118,200 (+12.4%)") using Figma's range styling API.
+  if (node.styledRanges && node.styledRanges.length > 0 && text.characters.length > 0) {
+    const maxLen = text.characters.length;
+    for (const range of node.styledRanges) {
+      const start = Math.max(0, Math.min(maxLen, range.start));
+      const end = Math.max(start, Math.min(maxLen, range.end));
+      if (end <= start) continue;
+      if (range.color !== undefined && typeof text.setRangeFills === "function") {
+        const parsed = parseColorToFigma(range.color);
+        text.setRangeFills(start, end, [
+          { type: "SOLID", color: parsed.rgb, opacity: parsed.opacity },
+        ]);
+      }
+    }
+  }
+
   if (node.strokes && node.strokes.length > 0) {
     const { paints, weight, align } = convertStrokes(node.strokes);
     text.strokes = paints;

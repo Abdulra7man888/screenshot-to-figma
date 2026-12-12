@@ -11,12 +11,13 @@ from PIL import Image
 from vision_pipeline.color_sampler import (
     sample_canvas_background,
     sample_region_colors,
-    sample_text_appearance,
+    sample_text_rich_appearance,
 )
 from vision_pipeline.detector import (
     ElementDetector,
     OmniParserDetector,
     OpenCVContourDetector,
+    _estimate_dpi_scale,
 )
 from vision_pipeline.icon_matcher import match_lucide_icon
 from vision_pipeline.models import (
@@ -34,7 +35,9 @@ from vision_pipeline.nms import (
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
 from vision_pipeline.vectorizer import (
     _detect_horizontal_gridlines,
+    vectorize_candlestick_chart,
     vectorize_chart,
+    vectorize_donut_chart,
     vectorize_icon,
 )
 
@@ -343,6 +346,7 @@ class VisionPipeline:
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
         arr = np.asarray(image, dtype=np.uint8)
         width, height = image.size
+        dpi_scale = _estimate_dpi_scale(width, height)
         canvas_bg = sample_canvas_background(image)
         canvas_bg_rgb = _hex_to_rgb(canvas_bg)
 
@@ -422,7 +426,10 @@ class VisionPipeline:
                     continue
 
             ocr_inside = _count_ocr_centers_inside(el.bounds, ocr_regions)
-            if el.kind == "CHART" and (
+            is_parametric_chart = el.kind == "CHART" and (
+                el.id.startswith("donut-") or el.id.startswith("candle-")
+            )
+            if el.kind == "CHART" and not is_parametric_chart and (
                 ocr_inside >= _CHART_MAX_OCR_LABELS
                 or _has_dominant_ocr_label(el.bounds, ocr_regions)
             ):
@@ -445,13 +452,22 @@ class VisionPipeline:
             else:
                 reconciled_detected.append(el)
 
-        # Drop stray non-text curve/area fragments sitting inside a verified CHART,
-        # while preserving real chart tooltips that tightly wrap an OCR label
-        # (e.g. "Nov: $118,200 (+12.4%)" or "$148,920").
+        # Drop stray non-text curve/area/candle/donut fragments sitting inside a
+        # verified CHART, while preserving real chart tooltips that tightly wrap
+        # an OCR label (e.g. "Nov: $118,200 (+12.4%)" or "$148,920").
         chart_boxes = [el.bounds for el in reconciled_detected if el.kind == "CHART"]
+        parametric_chart_boxes = [
+            el.bounds
+            for el in reconciled_detected
+            if el.kind == "CHART"
+            and (el.id.startswith("donut-") or el.id.startswith("candle-"))
+        ]
         if chart_boxes:
             cleaned_detected: list[DetectedElement] = []
             for el in reconciled_detected:
+                is_self_parametric = el.kind == "CHART" and (
+                    el.id.startswith("donut-") or el.id.startswith("candle-")
+                )
                 encloses_tooltip_ocr = any(
                     containment_ratio(reg.bounds, el.bounds) >= 0.72
                     and el.bounds.height >= reg.bounds.height * 1.15
@@ -459,6 +475,20 @@ class VisionPipeline:
                     and el.bounds.width <= reg.bounds.width * 2.2
                     for reg in ocr_regions
                 )
+                # Suppress shredded IMAGE/ICON/fake-CHART/sub-CONTAINER pieces inside
+                # verified parametric donut or candlestick charts (OCR text stays intact!).
+                if (
+                    not is_self_parametric
+                    and not encloses_tooltip_ocr
+                    and parametric_chart_boxes
+                    and el.kind in ("CONTAINER", "BUTTON", "IMAGE", "ICON", "CHART")
+                    and any(
+                        containment_ratio(el.bounds, pcb) >= 0.55
+                        and el.bounds.area < pcb.area * 0.92
+                        for pcb in parametric_chart_boxes
+                    )
+                ):
+                    continue
                 if (
                     el.kind in ("CONTAINER", "BUTTON")
                     and not encloses_tooltip_ocr
@@ -491,13 +521,19 @@ class VisionPipeline:
         colored: list[DetectedElement] = []
         for el in merged:
             if el.kind == "TEXT":
-                sampled, weight_hint = sample_text_appearance(image, el.bounds)
+                sampled, weight_hint, family_hint, styled_runs = (
+                    sample_text_rich_appearance(
+                        image, el.bounds, el.text or "", full_arr=arr
+                    )
+                )
                 colored.append(
                     el.model_copy(
                         update={
                             "colors": sampled,
                             "stroke_hex": None,
                             "font_weight_hint": weight_hint,
+                            "font_family_hint": family_hint,
+                            "styled_runs": styled_runs,
                         }
                     )
                 )
@@ -508,7 +544,14 @@ class VisionPipeline:
                 and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
                 and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
             )
-            sampled = sample_region_colors(image, el.bounds, is_circular=is_circular)
+            detect_effects = el.kind in ("CONTAINER", "BUTTON", "INPUT")
+            sampled = sample_region_colors(
+                image,
+                el.bounds,
+                is_circular=is_circular,
+                detect_effects=detect_effects,
+                full_arr=arr,
+            )
             stroke = el.stroke_hex or (
                 sampled.stroke_hex
                 if sampled.stroke_hex and sampled.stroke_hex != sampled.background_hex
@@ -539,54 +582,104 @@ class VisionPipeline:
                         )
             elif el.kind == "CHART":
                 patch = _crop_patch(arr, el.bounds)
-                inner = (
-                    patch[6:-6, 6:-6]
-                    if patch.shape[0] > 16 and patch.shape[1] > 16
-                    else patch
-                )
-                med = np.median(inner.reshape(-1, 3), axis=0)
-                chart_bg_rgb = (
-                    int(round(med[0])),
-                    int(round(med[1])),
-                    int(round(med[2])),
-                )
-                parent_container_boxes = [
-                    other.bounds
-                    for other in merged
-                    if other is not el and other.kind == "CONTAINER"
-                ]
-                expanded_bounds = _expand_chart_bounds_for_upper_gridlines(
-                    arr, el.bounds, chart_bg_rgb, ocr_regions, parent_container_boxes
-                )
-                if expanded_bounds != el.bounds:
-                    updates["bounds"] = expanded_bounds
-                    patch = _crop_patch(arr, expanded_bounds)
-                else:
-                    expanded_bounds = el.bounds
-                # Mask any OCR text boxes intersecting this chart patch so text
-                # labels are not traced into the chart stroke.
-                local_ocr_masks: list[tuple[int, int, int, int]] = []
-                bx1 = int(round(expanded_bounds.x))
-                by1 = int(round(expanded_bounds.y))
-                for reg in ocr_regions:
-                    if compute_iou(expanded_bounds, reg.bounds) > 0.0 or (
-                        expanded_bounds.x < reg.bounds.x2
-                        and reg.bounds.x < expanded_bounds.x2
-                        and expanded_bounds.y < reg.bounds.y2
-                        and reg.bounds.y < expanded_bounds.y2
-                    ):
-                        pad_m = 3
-                        local_ocr_masks.append(
-                            (
-                                int(round(reg.bounds.x)) - bx1 - pad_m,
-                                int(round(reg.bounds.y)) - by1 - pad_m,
-                                int(round(reg.bounds.x2)) - bx1 + pad_m,
-                                int(round(reg.bounds.y2)) - by1 + pad_m,
+                if el.id.startswith("donut-"):
+                    corners = np.array(
+                        [patch[0, 0], patch[0, -1], patch[-1, 0], patch[-1, -1]],
+                        dtype=np.float32,
+                    )
+                    med = np.median(corners, axis=0)
+                    chart_bg_rgb = (
+                        int(round(med[0])),
+                        int(round(med[1])),
+                        int(round(med[2])),
+                    )
+                    chart_svg = vectorize_donut_chart(patch, chart_bg_rgb)
+                elif el.id.startswith("candle-"):
+                    inner = (
+                        patch[6:-6, 6:-6]
+                        if patch.shape[0] > 16 and patch.shape[1] > 16
+                        else patch
+                    )
+                    med = np.median(inner.reshape(-1, 3), axis=0)
+                    chart_bg_rgb = (
+                        int(round(med[0])),
+                        int(round(med[1])),
+                        int(round(med[2])),
+                    )
+                    local_ocr_masks: list[tuple[int, int, int, int]] = []
+                    bx1 = int(round(el.bounds.x))
+                    by1 = int(round(el.bounds.y))
+                    for reg in ocr_regions:
+                        if (
+                            el.bounds.x < reg.bounds.x2
+                            and reg.bounds.x < el.bounds.x2
+                            and el.bounds.y < reg.bounds.y2
+                            and reg.bounds.y < el.bounds.y2
+                        ):
+                            pad_m = 3
+                            local_ocr_masks.append(
+                                (
+                                    int(round(reg.bounds.x)) - bx1 - pad_m,
+                                    int(round(reg.bounds.y)) - by1 - pad_m,
+                                    int(round(reg.bounds.x2)) - bx1 + pad_m,
+                                    int(round(reg.bounds.y2)) - by1 + pad_m,
+                                )
                             )
-                        )
-                chart_svg = vectorize_chart(
-                    patch, chart_bg_rgb, mask_boxes=local_ocr_masks
-                )
+                    chart_svg = vectorize_candlestick_chart(
+                        patch,
+                        chart_bg_rgb,
+                        mask_boxes=local_ocr_masks,
+                        dpi_scale=dpi_scale,
+                    )
+                else:
+                    inner = (
+                        patch[6:-6, 6:-6]
+                        if patch.shape[0] > 16 and patch.shape[1] > 16
+                        else patch
+                    )
+                    med = np.median(inner.reshape(-1, 3), axis=0)
+                    chart_bg_rgb = (
+                        int(round(med[0])),
+                        int(round(med[1])),
+                        int(round(med[2])),
+                    )
+                    parent_container_boxes = [
+                        other.bounds
+                        for other in merged
+                        if other is not el and other.kind == "CONTAINER"
+                    ]
+                    expanded_bounds = _expand_chart_bounds_for_upper_gridlines(
+                        arr, el.bounds, chart_bg_rgb, ocr_regions, parent_container_boxes
+                    )
+                    if expanded_bounds != el.bounds:
+                        updates["bounds"] = expanded_bounds
+                        patch = _crop_patch(arr, expanded_bounds)
+                    else:
+                        expanded_bounds = el.bounds
+                    # Mask any OCR text boxes intersecting this chart patch so text
+                    # labels are not traced into the chart stroke.
+                    local_ocr_masks = []
+                    bx1 = int(round(expanded_bounds.x))
+                    by1 = int(round(expanded_bounds.y))
+                    for reg in ocr_regions:
+                        if compute_iou(expanded_bounds, reg.bounds) > 0.0 or (
+                            expanded_bounds.x < reg.bounds.x2
+                            and reg.bounds.x < expanded_bounds.x2
+                            and expanded_bounds.y < reg.bounds.y2
+                            and reg.bounds.y < expanded_bounds.y2
+                        ):
+                            pad_m = 3
+                            local_ocr_masks.append(
+                                (
+                                    int(round(reg.bounds.x)) - bx1 - pad_m,
+                                    int(round(reg.bounds.y)) - by1 - pad_m,
+                                    int(round(reg.bounds.x2)) - bx1 + pad_m,
+                                    int(round(reg.bounds.y2)) - by1 + pad_m,
+                                )
+                            )
+                    chart_svg = vectorize_chart(
+                        patch, chart_bg_rgb, mask_boxes=local_ocr_masks
+                    )
                 if chart_svg is not None:
                     updates["svg_path"] = chart_svg
                 else:

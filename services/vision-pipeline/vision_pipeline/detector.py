@@ -990,6 +990,179 @@ def _extract_grouped_micro_icons(
     return micro_icons
 
 
+def _extract_donut_charts(
+    arr: np.ndarray,
+    dpi_scale: float,
+) -> list[DetectedElement]:
+    """
+    Detect multi-color circular donut/ring charts (hollow center surrounded by
+    high-chroma annular arcs) directly from chroma connected components so they
+    are reconstructed as editable native SVG arc charts instead of broken boxes.
+    """
+    import cv2  # type: ignore[import-not-found]
+    from vision_pipeline.vectorizer import is_donut_chart_patch
+
+    img_h, img_w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
+    mask = np.where(chroma >= 32.0, 255, 0).astype(np.uint8)
+
+    k_size = max(9, int(round(12 * dpi_scale)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(closed)
+    min_dim = max(64, int(round(76 * dpi_scale)))
+    max_dim = int(min(img_w, img_h) * 0.72)
+
+    donuts: list[DetectedElement] = []
+    idx = 0
+    for lbl in range(1, n_lbl):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if not (min_dim <= bw <= max_dim and min_dim <= bh <= max_dim):
+            continue
+        aspect = float(bw) / max(float(bh), 1.0)
+        if not (0.82 <= aspect <= 1.22):
+            continue
+
+        pad = max(4, int(round(4 * dpi_scale)))
+        px1 = max(0, x - pad)
+        py1 = max(0, y - pad)
+        px2 = min(img_w, x + bw + pad)
+        py2 = min(img_h, y + bh + pad)
+        patch = arr[py1:py2, px1:px2]
+        # Sample card background from the 4 corners of the donut bounding box
+        corners = np.array(
+            [patch[0, 0], patch[0, -1], patch[-1, 0], patch[-1, -1]], dtype=np.float32
+        )
+        bg_med = np.median(corners, axis=0)
+        bg_rgb = (int(round(bg_med[0])), int(round(bg_med[1])), int(round(bg_med[2])))
+        if not is_donut_chart_patch(patch, bg_rgb):
+            continue
+
+        donuts.append(
+            DetectedElement(
+                id=f"donut-{idx}",
+                kind="CHART",
+                bounds=BoundingBox(
+                    x=float(px1),
+                    y=float(py1),
+                    width=float(px2 - px1),
+                    height=float(py2 - py1),
+                ),
+                confidence=0.95,
+            )
+        )
+        idx += 1
+
+    return donuts
+
+
+def _extract_candlestick_charts(
+    arr: np.ndarray,
+    dpi_scale: float,
+    existing_elements: list[DetectedElement],
+) -> list[DetectedElement]:
+    """
+    Detect OHLC candlestick plot regions (repeating green/red candle bodies +
+    wicks + volume bars) inside large cards and crop tightly to the active plot
+    band (above timeframe selector buttons) so the candlestick chart compiles
+    to a single crisp editable SVG instead of shredded IMAGE blocks.
+    """
+    from vision_pipeline.vectorizer import is_candlestick_chart_patch
+
+    img_h, img_w = arr.shape[:2]
+    min_w = int(round(200 * dpi_scale))
+    min_h = int(round(130 * dpi_scale))
+
+    # Candidate host cards sorted smallest-first so we pick the tightest chart card.
+    # Reject tall full-phone/page containers (height > 55% of canvas or portrait aspect < 1.05).
+    candidates = sorted(
+        [
+            el.bounds
+            for el in existing_elements
+            if el.kind == "CONTAINER"
+            and el.bounds.width >= min_w
+            and el.bounds.height >= min_h
+            and el.bounds.height <= float(img_h) * 0.55
+            and (el.bounds.width / max(el.bounds.height, 1.0)) >= 1.05
+            and el.bounds.area < float(img_w * img_h) * 0.55
+        ],
+        key=lambda b: b.area,
+    )
+    if not candidates:
+        candidates = [
+            BoundingBox(x=0.0, y=0.0, width=float(img_w), height=float(img_h))
+        ]
+
+    charts: list[DetectedElement] = []
+    idx = 0
+    for box in candidates:
+        # Skip if already covers an extracted candlestick chart
+        if any(
+            ch.bounds.x >= box.x - 4
+            and ch.bounds.x2 <= box.x2 + 4
+            and ch.bounds.y >= box.y - 4
+            and ch.bounds.y2 <= box.y2 + 4
+            for ch in charts
+        ):
+            continue
+        x1 = max(0, int(round(box.x)))
+        y1 = max(0, int(round(box.y)))
+        x2 = min(img_w, int(round(box.x2)))
+        y2 = min(img_h, int(round(box.y2)))
+        patch = arr[y1:y2, x1:x2]
+        if patch.shape[0] < min_h or patch.shape[1] < min_w:
+            continue
+        inner = patch[6:-6, 6:-6] if patch.shape[0] > 16 and patch.shape[1] > 16 else patch
+        med = np.median(inner.reshape(-1, 3), axis=0)
+        bg_rgb = (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+        if not is_candlestick_chart_patch(patch, bg_rgb, dpi_scale=dpi_scale):
+            continue
+
+        # Trim tight around the active green/red candle + volume vertical band
+        # so timeframe selector tabs below the chart stay independent buttons.
+        rgb = patch.astype(np.float32)
+        bg_arr = np.array(bg_rgb, dtype=np.float32)
+        dist = np.linalg.norm(rgb - bg_arr, axis=2)
+        r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        active = (
+            ((g_ch > r_ch + 16.0) & (g_ch > b_ch + 6.0))
+            | ((r_ch > g_ch + 18.0) & (r_ch > b_ch + 8.0))
+        ) & (dist >= 16.0)
+        ys, xs = np.nonzero(active)
+        if ys.size < 40:
+            continue
+        pad_y = max(12, int(round(14 * dpi_scale)))
+        pad_x = max(8, int(round(10 * dpi_scale)))
+        cy1 = max(y1 + 4, y1 + int(ys.min()) - pad_y)
+        cy2 = min(y2 - 4, y1 + int(ys.max()) + max(6, int(round(6 * dpi_scale))))
+        cx1 = max(x1 + 4, x1 + int(xs.min()) - pad_x)
+        cx2 = min(x2 - 4, x1 + int(xs.max()) + pad_x)
+        if (cx2 - cx1) < min_w * 0.7 or (cy2 - cy1) < min_h * 0.6:
+            continue
+
+        charts.append(
+            DetectedElement(
+                id=f"candle-{idx}",
+                kind="CHART",
+                bounds=BoundingBox(
+                    x=float(cx1),
+                    y=float(cy1),
+                    width=float(cx2 - cx1),
+                    height=float(cy2 - cy1),
+                ),
+                confidence=0.95,
+            )
+        )
+        idx += 1
+
+    return charts
+
+
 class OpenCVContourDetector(ElementDetector):
     """
     Deterministic UI contour detector that works offline/CPU-only and in CI.
@@ -1080,17 +1253,22 @@ class OpenCVContourDetector(ElementDetector):
             )
 
         # Merge dedicated 1px divider lines, filled primitives (progress bars,
-        # status pills, bordered inputs), and grouped micro-icons when OpenCV is available.
+        # status pills, bordered inputs), grouped micro-icons, and parametric
+        # donut / candlestick chart regions when OpenCV is available.
         try:
             primitives = _extract_filled_primitives(arr, canvas_bg_rgb, dpi_scale=dpi_scale)
             dividers = _extract_divider_lines(arr)
             micro_icons = _extract_grouped_micro_icons(
                 arr, dpi_scale, [el.bounds for el in elements]
             )
+            donut_charts = _extract_donut_charts(arr, dpi_scale)
+            candlestick_charts = _extract_candlestick_charts(arr, dpi_scale, elements)
         except ImportError:
             primitives = []
             dividers = []
             micro_icons = []
+            donut_charts = []
+            candlestick_charts = []
 
         # Avoid duplicating contour boxes that already match a primitive closely
         existing_boxes = [el.bounds for el in elements]
@@ -1117,6 +1295,14 @@ class OpenCVContourDetector(ElementDetector):
         for mi in micro_icons:
             elements.append(mi)
             existing_boxes.append(mi.bounds)
+
+        for dc in donut_charts:
+            elements.append(dc)
+            existing_boxes.append(dc.bounds)
+
+        for cc in candlestick_charts:
+            elements.append(cc)
+            existing_boxes.append(cc.bounds)
 
         # Keep divider lines that are not redundant perimeter borders of detected boxes
         for div in dividers:

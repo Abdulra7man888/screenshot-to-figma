@@ -669,3 +669,468 @@ def vectorize_chart(
             )
     parts.append("</svg>")
     return "".join(parts)
+
+
+def is_donut_chart_patch(patch: np.ndarray, bg_rgb: tuple[int, int, int]) -> bool:
+    """
+    Return True if `patch` contains a circular donut/ring chart (hollow center
+    surrounded by saturated colored annular arc segments spanning >= 60% of 360°).
+    """
+    if patch.ndim != 3 or patch.shape[2] < 3:
+        return False
+    h, w = patch.shape[:2]
+    if min(h, w) < 56:
+        return False
+    aspect = float(w) / max(float(h), 1.0)
+    if not (0.82 <= aspect <= 1.22):
+        return False
+
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = np.array(bg_rgb, dtype=np.float32)
+    chroma = np.max(rgb, axis=2) - np.min(rgb, axis=2)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    ring_mask = (chroma >= 28.0) & (dist >= 24.0)
+    if int(np.count_nonzero(ring_mask)) < 40:
+        return False
+
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    r_max = min(h, w) / 2.0
+    yy, xx = np.ogrid[:h, :w]
+    rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+
+    # Hollow center check (inner 38% radius should be mostly background/text, not solid chroma)
+    core_mask = rr <= r_max * 0.38
+    if int(np.count_nonzero(core_mask)) > 0:
+        if float(np.mean(ring_mask[core_mask])) > 0.16:
+            return False
+
+    # Angular coverage check across 72 spokes in the outer annular band
+    annulus_pts = ring_mask & (rr >= r_max * 0.52) & (rr <= r_max * 1.02)
+    ys, xs = np.nonzero(annulus_pts)
+    if ys.size < 40:
+        return False
+
+    radii = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
+    r_in = float(np.percentile(radii, 8))
+    r_out = float(np.percentile(radii, 94))
+    if r_out < r_max * 0.72 or r_in < r_out * 0.38 or (r_out - r_in) < max(4.0, r_out * 0.08):
+        return False
+
+    angles = np.degrees(np.arctan2(ys - cy, xs - cx)) % 360.0
+    bins = np.floor(angles / 5.0).astype(np.int32)
+    covered_bins = int(np.unique(bins).size)
+    return covered_bins >= 44  # >= 61% of 72 angular bins
+
+
+def vectorize_donut_chart(
+    patch: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+) -> Optional[str]:
+    """
+    Reconstruct a donut/ring chart RGB patch into a clean, 100% native editable
+    multi-segment SVG with exact annular arc `<path>` primitives.
+    """
+    if not is_donut_chart_patch(patch, bg_rgb):
+        return None
+
+    h, w = patch.shape[:2]
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = np.array(bg_rgb, dtype=np.float32)
+    chroma = np.max(rgb, axis=2) - np.min(rgb, axis=2)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    ring_mask = (chroma >= 26.0) & (dist >= 22.0)
+
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    r_max = min(h, w) / 2.0
+    yy, xx = np.ogrid[:h, :w]
+    rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+
+    annulus_pts = ring_mask & (rr >= r_max * 0.45) & (rr <= r_max * 1.02)
+    ys, xs = np.nonzero(annulus_pts)
+    if ys.size < 40:
+        return None
+
+    # Refine center from outer-ring bounding box for sub-pixel symmetry
+    cx = 0.5 * (float(xs.min()) + float(xs.max()))
+    cy = 0.5 * (float(ys.min()) + float(ys.max()))
+    radii = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
+    r_in = float(np.percentile(radii, 6))
+    r_out = float(np.percentile(radii, 95))
+    stroke_w = max(4.0, r_out - r_in)
+    r_mid = 0.5 * (r_in + r_out)
+    r_sample_lo = r_in + stroke_w * 0.22
+    r_sample_hi = r_out - stroke_w * 0.22
+
+    # Sample color along 360 degree spokes around the ring midline
+    spoke_rgbs: list[Optional[np.ndarray]] = []
+    sample_radii = np.linspace(r_sample_lo, r_sample_hi, max(3, int(round(stroke_w * 0.6))))
+    for deg in range(360):
+        rad = np.deg2rad(float(deg))
+        cos_a = float(np.cos(rad))
+        sin_a = float(np.sin(rad))
+        vals: list[np.ndarray] = []
+        for sr in sample_radii:
+            sx = int(round(cx + sr * cos_a))
+            sy = int(round(cy + sr * sin_a))
+            if 0 <= sx < w and 0 <= sy < h and ring_mask[sy, sx]:
+                vals.append(rgb[sy, sx])
+        if vals:
+            spoke_rgbs.append(np.median(np.stack(vals, axis=0), axis=0))
+        else:
+            spoke_rgbs.append(None)
+
+    # Group contiguous angles with matching RGB color into arc segments
+    segments: list[list[object]] = []  # [start_deg, end_deg, list[np.ndarray]]
+    for deg in range(360):
+        col = spoke_rgbs[deg]
+        if col is None:
+            continue
+        if segments and segments[-1][1] == deg - 1:
+            ref_rgb = np.median(np.stack(segments[-1][2], axis=0), axis=0)  # type: ignore[arg-type]
+            if float(np.linalg.norm(col - ref_rgb)) <= 42.0:
+                segments[-1][1] = deg
+                segments[-1][2].append(col)  # type: ignore[union-attr]
+                continue
+        segments.append([deg, deg, [col]])
+
+    # Merge wrap-around segment crossing 359° -> 0°
+    if len(segments) >= 2 and segments[0][0] == 0 and segments[-1][1] == 359:
+        c_first = np.median(np.stack(segments[0][2], axis=0), axis=0)  # type: ignore[arg-type]
+        c_last = np.median(np.stack(segments[-1][2], axis=0), axis=0)  # type: ignore[arg-type]
+        if float(np.linalg.norm(c_first - c_last)) <= 42.0:
+            segments[-1][1] = int(segments[0][1]) + 360  # type: ignore[arg-type]
+            segments[-1][2].extend(segments[0][2])  # type: ignore[union-attr]
+            segments.pop(0)
+
+    # Filter out tiny <4° anti-aliased boundary slivers
+    valid_segs: list[tuple[float, float, str]] = []
+    for s_deg, e_deg, cols in segments:
+        span = int(e_deg) - int(s_deg) + 1  # type: ignore[arg-type]
+        if span < 4:
+            continue
+        med = np.median(np.stack(cols, axis=0), axis=0)  # type: ignore[arg-type]
+        seg_hex = rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
+        valid_segs.append((float(s_deg), float(e_deg) + 1.0, seg_hex))
+
+    if not valid_segs:
+        return None
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+        f'viewBox="0 0 {w} {h}">'
+    ]
+    for s_deg, e_deg, seg_hex in valid_segs:
+        sweep = e_deg - s_deg
+        if sweep >= 356.0:
+            parts.append(
+                f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy)}" '
+                f'r="{_format_coord(r_mid)}" fill="none" stroke="{seg_hex}" '
+                f'stroke-width="{_format_coord(stroke_w)}"/>'
+            )
+            continue
+        rad1 = np.deg2rad(s_deg)
+        rad2 = np.deg2rad(e_deg)
+        x1 = cx + r_mid * float(np.cos(rad1))
+        y1 = cy + r_mid * float(np.sin(rad1))
+        x2 = cx + r_mid * float(np.cos(rad2))
+        y2 = cy + r_mid * float(np.sin(rad2))
+        large_arc = 1 if sweep > 180.0 else 0
+        parts.append(
+            f'<path d="M {_format_coord(x1)} {_format_coord(y1)} '
+            f'A {_format_coord(r_mid)} {_format_coord(r_mid)} 0 {large_arc} 1 '
+            f'{_format_coord(x2)} {_format_coord(y2)}" '
+            f'fill="none" stroke="{seg_hex}" stroke-width="{_format_coord(stroke_w)}" '
+            f'stroke-linecap="butt"/>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def is_candlestick_chart_patch(
+    patch: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+    dpi_scale: float = 1.0,
+) -> bool:
+    """
+    Return True if `patch` is an OHLC candlestick chart containing repeating
+    vertical green (bullish) and red (bearish) candle bodies across the plot.
+    """
+    if patch.ndim != 3 or patch.shape[2] < 3:
+        return False
+    h, w = patch.shape[:2]
+    if w < int(round(180 * dpi_scale)) or h < int(round(120 * dpi_scale)):
+        return False
+    # Candlestick chart plots are landscape (or near-square), never tall portrait
+    # phone screens or full-page containers.
+    aspect = float(w) / max(float(h), 1.0)
+    if aspect < 1.05 or aspect > 4.0:
+        return False
+
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = np.array(bg_rgb, dtype=np.float32)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+
+    r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    green = (g_ch > r_ch + 28.0) & (g_ch > b_ch + 14.0) & (dist >= 40.0)
+    red = (r_ch > g_ch + 34.0) & (r_ch > b_ch + 18.0) & (dist >= 40.0)
+
+    # Erode horizontally slightly to count genuine vertical candle bodies (not 1px noise)
+    min_bw = max(2, int(round(2.5 * dpi_scale)))
+    max_bw = max(18, int(round(16 * dpi_scale)))
+    min_bh = max(5, int(round(5 * dpi_scale)))
+    k_body = cv2.getStructuringElement(cv2.MORPH_RECT, (min_bw, 3))
+
+    def _count_candles(mask_bool: np.ndarray) -> tuple[int, list[int], list[int]]:
+        opened = cv2.morphologyEx(mask_bool.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(opened)
+        xs_list: list[int] = []
+        ws_list: list[int] = []
+        for lbl in range(1, n_lbl):
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if (
+                min_bw <= bw <= max_bw
+                and bh >= min_bh
+                and bh <= int(h * 0.55)
+                and area >= int(bw * bh * 0.55)
+            ):
+                xs_list.append(int(stats[lbl, cv2.CC_STAT_LEFT]))
+                ws_list.append(bw)
+        return len(xs_list), xs_list, ws_list
+
+    g_cnt, g_xs, g_ws = _count_candles(green)
+    r_cnt, r_xs, r_ws = _count_candles(red)
+    if g_cnt < 4 or r_cnt < 4 or (g_cnt + r_cnt) < 10:
+        return False
+
+    all_xs = g_xs + r_xs
+    all_ws = g_ws + r_ws
+    x_span = max(all_xs) - min(all_xs)
+    if x_span < int(w * 0.35):
+        return False
+    # Candlestick bodies share a reasonably uniform bar width across the series
+    ws_arr = np.array(all_ws, dtype=np.float32)
+    if float(np.std(ws_arr) / max(float(np.mean(ws_arr)), 1.0)) > 0.55:
+        return False
+    return True
+
+
+def vectorize_candlestick_chart(
+    patch: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+    mask_boxes: Sequence[tuple[int, int, int, int]] = (),
+    dpi_scale: float = 1.0,
+) -> Optional[str]:
+    """
+    Reconstruct an OHLC candlestick chart (green/red bodies, 1px centered wicks,
+    moving-average line, volume histogram bars, subtle gridlines, and optional
+    dashed current-price line) into clean, 100% native editable SVG markup.
+    """
+    if patch.ndim != 3 or patch.shape[2] < 3:
+        return None
+    h, w = patch.shape[:2]
+    if w < 120 or h < 80:
+        return None
+
+    working = patch[:, :, :3].copy()
+    if mask_boxes:
+        bg_u8 = np.array(bg_rgb, dtype=np.uint8)
+        for mx1, my1, mx2, my2 in mask_boxes:
+            cx1 = max(0, min(w, int(mx1)))
+            cy1 = max(0, min(h, int(my1)))
+            cx2 = max(0, min(w, int(mx2)))
+            cy2 = max(0, min(h, int(my2)))
+            if cx2 > cx1 and cy2 > cy1:
+                working[cy1:cy2, cx1:cx2] = bg_u8
+
+    rgb = working.astype(np.float32)
+    bg = np.array(bg_rgb, dtype=np.float32)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    chroma = np.max(rgb, axis=2) - np.min(rgb, axis=2)
+    bg_chroma = float(np.max(bg) - np.min(bg))
+
+    r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    # Separate bright candles from dimmer translucent volume bars at bottom
+    green_all = (g_ch > r_ch + 16.0) & (g_ch > b_ch + 6.0) & (dist >= 16.0)
+    red_all = (r_ch > g_ch + 18.0) & (r_ch > b_ch + 8.0) & (dist >= 16.0)
+    green_bright = (g_ch > r_ch + 32.0) & (g_ch > b_ch + 14.0) & (dist >= 48.0)
+    red_bright = (r_ch > g_ch + 36.0) & (r_ch > b_ch + 18.0) & (dist >= 48.0)
+
+    # Detect moving-average line (distinct purple/blue/amber accent not green/red)
+    ma_mask = (
+        (b_ch > g_ch + 18.0) & (b_ch > r_ch - 35.0) & (dist >= 32.0) & ~green_all & ~red_all
+    )
+
+    # Detect horizontal & vertical subtle gridlines across chart background
+    non_fg = ~(green_all | red_all | ma_mask)
+    gridlines = _detect_horizontal_gridlines(
+        rgb, dist, chroma, bg_chroma, 0, 0, curve_mask=~non_fg
+    )
+
+    # Extract bright candle bodies + centered wicks
+    min_bw = max(2, int(round(3.0 * dpi_scale)))
+    max_bw = max(22, int(round(20 * dpi_scale)))
+    k_body = cv2.getStructuringElement(cv2.MORPH_RECT, (min_bw, 3))
+
+    candles: list[tuple[float, float, float, float, float, float, str]] = []
+    # (bx, by, bw, bh, wick_y1, wick_y2, hex)
+
+    for bright_mask, full_mask in ((green_bright, green_all), (red_bright, red_all)):
+        opened = cv2.morphologyEx(bright_mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(opened)
+        for lbl in range(1, n_lbl):
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            if not (min_bw <= bw <= max_bw and bh >= 3 and bh <= int(h * 0.60)):
+                continue
+            body_px = rgb[by : by + bh, bx : bx + bw][bright_mask[by : by + bh, bx : bx + bw]]
+            if body_px.size == 0:
+                continue
+            med = np.median(body_px, axis=0)
+            chex = rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
+
+            # Trace thin vertical wick above and below the candle center column
+            cx = bx + bw // 2
+            wx1 = max(0, cx - max(1, int(round(1.5 * dpi_scale))))
+            wx2 = min(w, cx + max(2, int(round(2.0 * dpi_scale))))
+            wick_y1 = by
+            gap_run = 0
+            for yy in range(by - 1, max(0, by - int(h * 0.30)) - 1, -1):
+                if np.any(full_mask[yy, wx1:wx2]):
+                    wick_y1 = yy
+                    gap_run = 0
+                else:
+                    gap_run += 1
+                    if gap_run > max(3, int(round(3 * dpi_scale))):
+                        break
+            wick_y2 = by + bh
+            gap_run = 0
+            for yy in range(by + bh, min(h, by + bh + int(h * 0.30))):
+                if np.any(full_mask[yy, wx1:wx2]):
+                    wick_y2 = yy + 1
+                    gap_run = 0
+                else:
+                    gap_run += 1
+                    if gap_run > max(3, int(round(3 * dpi_scale))):
+                        break
+
+            candles.append(
+                (float(bx), float(by), float(bw), float(bh), float(wick_y1), float(wick_y2), chex)
+            )
+
+    if len(candles) < 6:
+        return None
+
+    # Detect bottom volume bars (dimmer green/red bars in lower 25% of patch not overlapping bright candles)
+    vol_top = int(h * 0.72)
+    vol_bars: list[tuple[float, float, float, float, str]] = []
+    for full_mask, bright_mask in ((green_all, green_bright), (red_all, red_bright)):
+        dim_only = full_mask[vol_top:, :] & ~bright_mask[vol_top:, :]
+        opened_v = cv2.morphologyEx(dim_only.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(opened_v)
+        for lbl in range(1, n_lbl):
+            vx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            vy = int(stats[lbl, cv2.CC_STAT_TOP]) + vol_top
+            vw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            vh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            if min_bw <= vw <= max_bw and vh >= 4:
+                vpx = rgb[vy : vy + vh, vx : vx + vw][full_mask[vy : vy + vh, vx : vx + vw]]
+                if vpx.size == 0:
+                    continue
+                med = np.median(vpx, axis=0)
+                vhex = rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
+                vol_bars.append((float(vx), float(vy), float(vw), float(vh), vhex))
+
+    # Detect colored horizontal dashed price line (e.g. green dashed line at current price)
+    price_line: Optional[tuple[float, str]] = None
+    for mask_col in (green_all, red_all):
+        row_cov = np.mean(mask_col, axis=1)
+        cand_rows = np.nonzero((row_cov >= 0.14) & (row_cov <= 0.72))[0]
+        for r in cand_rows.tolist():
+            on_1d = mask_col[r, :].astype(np.int8)
+            transitions = int(np.count_nonzero(np.diff(on_1d) == 1))
+            xs_on = np.nonzero(on_1d)[0]
+            if (
+                transitions >= 8
+                and xs_on.size >= 16
+                and (int(xs_on[-1]) - int(xs_on[0])) >= int(w * 0.55)
+            ):
+                med = np.median(rgb[r, xs_on], axis=0)
+                price_line = (
+                    float(r),
+                    rgb_to_hex(int(med[0]), int(med[1]), int(med[2])),
+                )
+                break
+        if price_line is not None:
+            break
+
+    # Trace moving-average overlay polyline if present
+    ma_svg = ""
+    if int(np.count_nonzero(ma_mask)) >= 30:
+        step = max(2, min(5, w // 60))
+        ma_pts: list[tuple[float, float]] = []
+        for cx in range(0, w, step):
+            ys = np.nonzero(ma_mask[:, cx])[0]
+            if ys.size > 0 and (int(ys[-1]) - int(ys[0])) <= int(24 * dpi_scale):
+                ma_pts.append((float(cx), float(np.median(ys))))
+        if len(ma_pts) >= 6:
+            ma_med = np.median(rgb[ma_mask], axis=0)
+            ma_hex = rgb_to_hex(int(ma_med[0]), int(ma_med[1]), int(ma_med[2]))
+            pts_np = np.array(ma_pts, dtype=np.float32).reshape(-1, 1, 2)
+            approx = cv2.approxPolyDP(pts_np, 2.0, False).reshape(-1, 2)
+            if len(approx) >= 2:
+                cmds = [f"M {_format_coord(approx[0][0])} {_format_coord(approx[0][1])}"]
+                for px, py in approx[1:]:
+                    cmds.append(f"L {_format_coord(px)} {_format_coord(py)}")
+                ma_sw = max(2.0, round(2.2 * dpi_scale, 1))
+                ma_svg = (
+                    f'<path d="{" ".join(cmds)}" fill="none" stroke="{ma_hex}" '
+                    f'stroke-width="{ma_sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
+
+    wick_w = max(1.0, round(1.4 * dpi_scale, 1))
+    dash_px = max(4, min(12, int(round(w / 100.0))))
+    grid_sw = max(1.0, min(2.0, round(w / 600.0, 1)))
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+        f'viewBox="0 0 {w} {h}">'
+    ]
+    for gy, ghex, is_dashed in gridlines:
+        dash_attr = f' stroke-dasharray="{dash_px} {dash_px}"' if is_dashed else ""
+        parts.append(
+            f'<line x1="0" y1="{_format_coord(gy)}" x2="{w}" y2="{_format_coord(gy)}" '
+            f'stroke="{ghex}" stroke-width="{grid_sw}"{dash_attr} opacity="0.85"/>'
+        )
+    if price_line is not None:
+        py, phex = price_line
+        parts.append(
+            f'<line x1="0" y1="{_format_coord(py)}" x2="{w}" y2="{_format_coord(py)}" '
+            f'stroke="{phex}" stroke-width="{grid_sw}" '
+            f'stroke-dasharray="{dash_px} {dash_px}" opacity="0.9"/>'
+        )
+    for vx, vy, vw, vh, vhex in vol_bars:
+        parts.append(
+            f'<rect x="{_format_coord(vx)}" y="{_format_coord(vy)}" '
+            f'width="{_format_coord(vw)}" height="{_format_coord(vh)}" '
+            f'rx="1" fill="{vhex}"/>'
+        )
+    for bx, by, bw, bh, wy1, wy2, chex in sorted(candles, key=lambda c: c[0]):
+        cx = bx + bw / 2.0
+        parts.append(
+            f'<line x1="{_format_coord(cx)}" y1="{_format_coord(wy1)}" '
+            f'x2="{_format_coord(cx)}" y2="{_format_coord(wy2)}" '
+            f'stroke="{chex}" stroke-width="{wick_w}"/>'
+        )
+        parts.append(
+            f'<rect x="{_format_coord(bx)}" y="{_format_coord(by)}" '
+            f'width="{_format_coord(bw)}" height="{_format_coord(bh)}" '
+            f'rx="1" fill="{chex}"/>'
+        )
+    if ma_svg:
+        parts.append(ma_svg)
+    parts.append("</svg>")
+    return "".join(parts)

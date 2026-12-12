@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import math
+import re
 from typing import Optional
 
 import numpy as np
 from PIL import Image
 
-from vision_pipeline.models import BoundingBox, SampledColors
+from vision_pipeline.models import (
+    BoundingBox,
+    DropShadowHint,
+    GradientStopHint,
+    LinearGradientHint,
+    SampledColors,
+    TextStyleRun,
+)
 
 
 def rgb_to_hex(r: int, g: int, b: int) -> str:
@@ -113,15 +122,221 @@ def _sample_high_contrast_foreground(
     return rgb_to_hex(int(fg_rgb[0]), int(fg_rgb[1]), int(fg_rgb[2]))
 
 
+def sample_linear_gradient(
+    patch: np.ndarray,
+    is_circular: bool = False,
+) -> Optional[LinearGradientHint]:
+    """
+    Fit a 2D RGB plane C(u, v) = c0 + gx*u + gy*v via 2-pass IRLS least squares
+    to detect true CSS/UI linear gradients while rejecting text/icon outliers
+    and flat solid fills. Returns exact angle matching Figma's gradient transform
+    and 3 color stops (0.0, 0.5, 1.0), or None for solid/non-gradient surfaces.
+    """
+    h, w, _ = patch.shape
+    if h < 20 or w < 28 or min(h, w) <= 6:
+        return None
+
+    # Inset to avoid borders and corner antialiasing
+    inset_y = max(3, min(8, h // 6))
+    inset_x = max(3, min(8, w // 6))
+    inner = patch[inset_y : h - inset_y, inset_x : w - inset_x, :3].astype(np.float32)
+    ih, iw = inner.shape[:2]
+    if ih < 8 or iw < 8:
+        return None
+
+    # Strided sub-sampling for sub-millisecond CPU speed
+    step_y = max(1, ih // 24)
+    step_x = max(1, iw // 24)
+    ys = np.arange(0, ih, step_y)
+    xs = np.arange(0, iw, step_x)
+    grid_y, grid_x = np.meshgrid(ys, xs, indexing="ij")
+    sub_rgb = inner[grid_y, grid_x]  # (ny, nx, 3)
+
+    u = (grid_x.astype(np.float32) + float(inset_x)) / max(float(w - 1), 1.0) - 0.5
+    v = (grid_y.astype(np.float32) + float(inset_y)) / max(float(h - 1), 1.0) - 0.5
+
+    if is_circular:
+        keep = (u * u + v * v) <= (0.38 * 0.38)
+        u_flat = u[keep]
+        v_flat = v[keep]
+        rgb_flat = sub_rgb[keep]
+    else:
+        u_flat = u.reshape(-1)
+        v_flat = v.reshape(-1)
+        rgb_flat = sub_rgb.reshape(-1, 3)
+
+    n_pts = int(u_flat.size)
+    if n_pts < 16:
+        return None
+
+    A = np.stack([u_flat, v_flat, np.ones(n_pts, dtype=np.float32)], axis=1)
+    coef, _, _, _ = np.linalg.lstsq(A, rgb_flat, rcond=None)
+    pred = A @ coef
+    res = np.linalg.norm(rgb_flat - pred, axis=1)
+
+    # Pass 2 (IRLS): exclude text/icon outliers and refit on clean card surface
+    inlier_thresh = max(14.0, float(np.percentile(res, 68)))
+    inliers = res <= inlier_thresh
+    if float(np.mean(inliers)) < 0.52 or int(np.count_nonzero(inliers)) < 12:
+        return None
+
+    A_in = A[inliers]
+    rgb_in = rgb_flat[inliers]
+    coef, _, _, _ = np.linalg.lstsq(A_in, rgb_in, rcond=None)
+    res_in = np.linalg.norm(rgb_in - (A_in @ coef), axis=1)
+    if float(np.median(res_in)) > 7.5:
+        return None
+
+    # Reject flat solid cards where >= 60% of surface pixels sit within 6 RGB of
+    # a single constant median color (prevents a single corner badge or left-aligned
+    # text label from tilting a white card into a faint fake gradient).
+    inlier_med = np.median(rgb_in, axis=0)
+    flat_ratio = float(np.mean(np.linalg.norm(rgb_in - inlier_med, axis=1) <= 6.0))
+    if flat_ratio >= 0.60:
+        return None
+
+    # Dominant gradient axis from the 2x3 Jacobian [gx; gy]
+    J = coef[:2, :]  # shape (2, 3)
+    _, svals, _ = np.linalg.svd(J, full_matrices=False)
+    if svals.size == 0 or float(svals[0]) < 24.0:
+        return None
+
+    # Unit direction (dx, dy) maximizing color change
+    u_svd, _, _ = np.linalg.svd(J, full_matrices=False)
+    dx, dy = float(u_svd[0, 0]), float(u_svd[1, 0])
+    # Orient consistently toward darker-or-higher-index endpoint (prefer top->bottom or left->right)
+    if (abs(dx) >= abs(dy) and dx < 0) or (abs(dy) > abs(dx) and dy < 0):
+        dx, dy = -dx, -dy
+
+    # Evaluate start (t=-0.5), mid (t=0.0), end (t=+0.5) along (dx, dy)
+    c0 = coef[2, :]
+    step_vec = dx * coef[0, :] + dy * coef[1, :]
+    c_start = np.clip(c0 - 0.5 * step_vec, 0.0, 255.0)
+    c_mid = np.clip(c0, 0.0, 255.0)
+    c_end = np.clip(c0 + 0.5 * step_vec, 0.0, 255.0)
+
+    total_delta = float(np.linalg.norm(c_end - c_start))
+    if total_delta < 26.0:
+        return None
+
+    # Match Figma createLinearGradientTransform(angleDeg):
+    # rad = (angleDeg - 90) * pi / 180 -> (cos(rad), sin(rad)) == (dx, dy)
+    angle_deg = round((math.degrees(math.atan2(dy, dx)) + 90.0) % 360.0, 1)
+    start_hex = rgb_to_hex(int(c_start[0]), int(c_start[1]), int(c_start[2]))
+    mid_hex = rgb_to_hex(int(c_mid[0]), int(c_mid[1]), int(c_mid[2]))
+    end_hex = rgb_to_hex(int(c_end[0]), int(c_end[1]), int(c_end[2]))
+    if start_hex == end_hex:
+        return None
+
+    return LinearGradientHint(
+        angle=angle_deg,
+        stops=[
+            GradientStopHint(position=0.0, color=start_hex),
+            GradientStopHint(position=0.5, color=mid_hex),
+            GradientStopHint(position=1.0, color=end_hex),
+        ],
+    )
+
+
+def sample_drop_shadow(
+    arr: np.ndarray,
+    bounds: BoundingBox,
+) -> Optional[DropShadowHint]:
+    """
+    Detect a soft Gaussian exterior drop shadow directly beneath/around a card
+    or floating tooltip by measuring monotonic luminance darkening across a
+    1..10px exterior band relative to the clean parent surface 12..16px away.
+    """
+    img_h, img_w = arr.shape[:2]
+    x1 = max(0, int(round(bounds.x)))
+    y1 = max(0, int(round(bounds.y)))
+    x2 = min(img_w, int(round(bounds.x2)))
+    y2 = min(img_h, int(round(bounds.y2)))
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 32 or bh < 20 or y2 + 14 > img_h:
+        return None
+
+    # Sample middle 56% of width to stay cleanly clear of rounded corners
+    mx1 = x1 + max(4, int(bw * 0.22))
+    mx2 = x2 - max(4, int(bw * 0.22))
+    if mx2 - mx1 < 16:
+        return None
+
+    far_y1 = min(img_h - 2, y2 + 12)
+    far_y2 = min(img_h, y2 + 16)
+    if far_y2 <= far_y1:
+        return None
+
+    far_strip = arr[far_y1:far_y2, mx1:mx2, :3].astype(np.float32)
+    parent_bg = np.median(far_strip.reshape(-1, 3), axis=0)
+    # Require a reasonably clean exterior background (avoid busy neighbor elements)
+    far_spread = float(np.median(np.linalg.norm(far_strip.reshape(-1, 3) - parent_bg, axis=1)))
+    if far_spread > 10.0:
+        return None
+
+    parent_lum = _luminance(parent_bg)
+    if parent_lum < 22.0:
+        # Pure-black dark canvases cannot show a darker drop shadow
+        return None
+
+    near_band = arr[y2 + 1 : min(img_h, y2 + 11), mx1:mx2, :3].astype(np.float32)
+    if near_band.shape[0] < 6:
+        return None
+
+    # Row-by-row luminance drop below parent_bg (positive = darker shadow)
+    row_lums = (
+        0.2126 * near_band[:, :, 0]
+        + 0.7152 * near_band[:, :, 1]
+        + 0.0722 * near_band[:, :, 2]
+    )
+    row_drops = parent_lum - np.median(row_lums, axis=1)
+
+    near_drop = float(np.max(row_drops[:3]))
+    mid_drop = float(np.mean(row_drops[3:6]))
+    far_drop = float(np.mean(row_drops[6:]))
+
+    # Physical Gaussian shadow: noticeable near edge, strictly decaying outward
+    min_peak = 3.5 if parent_lum >= 200.0 else 5.0
+    if near_drop < min_peak:
+        return None
+    if not (near_drop > mid_drop + 0.8 and mid_drop >= far_drop - 0.5 and far_drop < near_drop * 0.65):
+        return None
+    # Verify shadow runs smoothly across at least 60% of the middle card span
+    first_rows_dark = (parent_lum - row_lums[:2]) >= (min_peak * 0.55)
+    if float(np.mean(first_rows_dark)) < 0.60:
+        return None
+
+    # Estimate blur radius from half-maximum decay distance
+    half_lvl = near_drop * 0.45
+    reach = 2.0
+    for d_idx, val in enumerate(row_drops.tolist(), start=1):
+        if val >= half_lvl:
+            reach = float(d_idx)
+    radius = round(max(4.0, min(24.0, reach * 2.5)), 1)
+    offset_y = round(max(1.0, min(10.0, reach * 0.75)), 1)
+    opacity = round(max(0.05, min(0.28, (near_drop / max(parent_lum, 60.0)) * 2.2)), 2)
+
+    return DropShadowHint(
+        color="#0F172A" if parent_lum >= 160.0 else "#000000",
+        opacity=opacity,
+        offset_x=0.0,
+        offset_y=offset_y,
+        radius=radius,
+    )
+
+
 def sample_region_colors(
     image: Image.Image,
     bounds: BoundingBox,
     border_px: int = 2,
     is_circular: bool = False,
+    detect_effects: bool = False,
+    full_arr: Optional[np.ndarray] = None,
 ) -> SampledColors:
     """
     Sample dominant background color, optional border stroke hex (for bordered
-    cards/circles), and highest-contrast foreground/text hex color for `bounds`.
+    cards/circles), highest-contrast foreground/text hex color, and (when
+    `detect_effects=True`) linear gradient + outer drop-shadow parameters.
     """
     rgb_img = image.convert("RGB")
     img_w, img_h = rgb_img.size
@@ -131,7 +346,10 @@ def sample_region_colors(
     x2 = max(x1 + 1, min(img_w, int(round(bounds.x2))))
     y2 = max(y1 + 1, min(img_h, int(round(bounds.y2))))
 
-    patch = np.asarray(rgb_img.crop((x1, y1, x2, y2)), dtype=np.float32)
+    if full_arr is not None:
+        patch = full_arr[y1:y2, x1:x2, :3].astype(np.float32)
+    else:
+        patch = np.asarray(rgb_img.crop((x1, y1, x2, y2)), dtype=np.float32)
     h, w, _ = patch.shape
 
     stroke_hex: Optional[str] = None
@@ -160,10 +378,12 @@ def sample_region_colors(
     elif h >= 14 and w >= 14:
         inset_ring = _extract_inset_ring(patch, inset=4)
         bg_rgb = np.median(inset_ring, axis=0)
-        # Inspect the outermost 2px border band (tolerant of ±1px box alignment)
+        # Inspect the outermost 2px border band (tolerant of ±1px box alignment).
+        # Bright white cards/tooltips often have crisp subtle #E2E8F0 borders (~12 RGB delta).
         border_band = _extract_border_pixels(patch, border_px=2)
         border_dists = np.linalg.norm(border_band - bg_rgb, axis=1)
-        distinct_mask = border_dists >= 18.0
+        border_thresh = 11.0 if _luminance(bg_rgb) >= 240.0 else 18.0
+        distinct_mask = border_dists >= border_thresh
         if np.mean(distinct_mask) >= 0.25:
             stroke_rgb = np.median(border_band[distinct_mask], axis=0)
             stroke_hex = rgb_to_hex(
@@ -174,7 +394,21 @@ def sample_region_colors(
         bg_rgb = np.median(border_pixels, axis=0)
 
     background_hex = rgb_to_hex(int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]))
-    is_gradient = _detect_gradient(patch)
+    gradient_hint = (
+        sample_linear_gradient(patch, is_circular=is_circular)
+        if detect_effects
+        else None
+    )
+    is_gradient = gradient_hint is not None or _detect_gradient(patch)
+
+    drop_shadow_hint: Optional[DropShadowHint] = None
+    if detect_effects and not is_circular:
+        src_arr = (
+            full_arr
+            if full_arr is not None
+            else np.asarray(rgb_img, dtype=np.uint8)
+        )
+        drop_shadow_hint = sample_drop_shadow(src_arr, bounds)
 
     inset = 2 if (h > 8 and w > 8) else (1 if (h > 4 and w > 4) else 0)
     interior = (
@@ -189,6 +423,8 @@ def sample_region_colors(
         foreground_hex=foreground_hex,
         stroke_hex=stroke_hex,
         is_gradient=is_gradient,
+        gradient=gradient_hint,
+        drop_shadow=drop_shadow_hint,
     )
 
 
@@ -280,9 +516,166 @@ def estimate_font_weight_hint(
     return 400
 
 
+def _hex_to_rgb_vec(hex_color: str) -> np.ndarray:
+    c = hex_color.lstrip("#")
+    return np.array([int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)], dtype=np.float32)
+
+
+def sample_text_styled_runs(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+    text: str,
+    default_hex: str,
+) -> list[TextStyleRun]:
+    """
+    Detect mixed-color inline text spans within a single OCR line (e.g.
+    '$1,027 / $1,200', 'Nov: $118,200 (+12.4%)', 'Checking •••• 4820 $8,240.50')
+    by segmenting visual word ink clusters and sampling each word's peak ink
+    color independently. Returns [] for uniform single-color text.
+    """
+    if not text or patch.ndim != 3 or patch.shape[1] < 36 or patch.shape[0] < 8:
+        return []
+    tokens = list(re.finditer(r"\S+", text))
+    if len(tokens) < 2:
+        return []
+
+    h, w = patch.shape[:2]
+    rgb = patch[:, :, :3].astype(np.float32)
+    dist = np.linalg.norm(rgb - bg_rgb.astype(np.float32), axis=2)
+    ink = dist >= 22.0
+    col_has_ink = np.any(ink, axis=0)
+    ink_cols = np.nonzero(col_has_ink)[0]
+    if ink_cols.size < 12:
+        return []
+
+    ix1, ix2 = int(ink_cols[0]), int(ink_cols[-1])
+    ink_span = max(1, ix2 - ix1 + 1)
+
+    # Try exact visual word clustering first (gaps >= max(2, 0.14*h))
+    gap_thresh = max(2, int(round(h * 0.14)))
+    clusters: list[tuple[int, int]] = []
+    cur_start: Optional[int] = None
+    blank_run = 0
+    for cx in range(ix1, ix2 + 1):
+        if col_has_ink[cx]:
+            if cur_start is None:
+                cur_start = cx
+            blank_run = 0
+        else:
+            if cur_start is not None:
+                blank_run += 1
+                if blank_run >= gap_thresh:
+                    clusters.append((cur_start, cx - blank_run))
+                    cur_start = None
+                    blank_run = 0
+    if cur_start is not None:
+        clusters.append((cur_start, ix2))
+
+    use_clusters = len(clusters) == len(tokens)
+    total_chars = max(1, len(text))
+    default_rgb = _hex_to_rgb_vec(default_hex)
+
+    raw_runs: list[tuple[int, int, str, np.ndarray]] = []
+    for idx, match in enumerate(tokens):
+        s_idx, e_idx = match.start(), match.end()
+        if use_clusters:
+            sx1, sx2 = clusters[idx]
+        else:
+            sx1 = ix1 + int(round((s_idx / float(total_chars)) * ink_span))
+            sx2 = ix1 + int(round((e_idx / float(total_chars)) * ink_span))
+        sx1 = max(0, min(w - 1, sx1))
+        sx2 = max(sx1 + 2, min(w, sx2 + 1))
+        tok_patch = patch[:, sx1:sx2, :3]
+        tok_hex = sample_peak_text_color(tok_patch, bg_rgb)
+        tok_rgb = _hex_to_rgb_vec(tok_hex)
+        raw_runs.append((s_idx, e_idx, tok_hex, tok_rgb))
+
+    # Only emit styled runs when at least one token genuinely differs from
+    # the line's dominant foreground color (>= 40 RGB distance).
+    max_diff = max(float(np.linalg.norm(r[3] - default_rgb)) for r in raw_runs)
+    if max_diff < 40.0:
+        return []
+
+    # Merge contiguous tokens with matching colors (<= 24 RGB) into clean spans
+    merged: list[TextStyleRun] = []
+    for s_idx, e_idx, tok_hex, tok_rgb in raw_runs:
+        if float(np.linalg.norm(tok_rgb - default_rgb)) < 32.0:
+            continue
+        if merged and merged[-1].color is not None:
+            prev_rgb = _hex_to_rgb_vec(merged[-1].color)
+            if float(np.linalg.norm(tok_rgb - prev_rgb)) <= 24.0:
+                merged[-1] = TextStyleRun(
+                    start=merged[-1].start, end=e_idx, color=merged[-1].color
+                )
+                continue
+        merged.append(TextStyleRun(start=s_idx, end=e_idx, color=tok_hex))
+
+    return merged
+
+
+def detect_monospace_font(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+    text: str,
+) -> Optional[str]:
+    """
+    Detect tabular/monospace numeric readouts (e.g. Order Book prices
+    '98,409.50', '1.428 BTC', timestamps '14:20PM', card digits '09/28')
+    from character content + uniform horizontal glyph pitch.
+    Returns 'JetBrains Mono' when monospace, else None.
+    """
+    stripped = text.strip()
+    if len(stripped) < 4 or patch.ndim != 3 or patch.shape[1] < 24:
+        return None
+    digit_count = sum(1 for ch in stripped if ch.isdigit())
+    if digit_count < 4:
+        return None
+    # Restrict to financial/numeric/timestamp/code readouts (avoid prose sentences)
+    non_space = [ch for ch in stripped if not ch.isspace()]
+    if digit_count / max(len(non_space), 1) < 0.45:
+        return None
+    allowed_alpha = {"b", "t", "c", "u", "s", "d", "e", "r", "a", "p", "m", "k"}
+    if any(ch.isalpha() and ch.lower() not in allowed_alpha for ch in non_space):
+        return None
+
+    # Measure horizontal glyph center-to-center pitch variance
+    rgb = patch[:, :, :3].astype(np.float32)
+    dist = np.linalg.norm(rgb - bg_rgb.astype(np.float32), axis=2)
+    col_has_ink = np.any(dist >= 24.0, axis=0)
+    glyph_centers: list[float] = []
+    g_start: Optional[int] = None
+    for cx in range(col_has_ink.size):
+        if col_has_ink[cx]:
+            if g_start is None:
+                g_start = cx
+        elif g_start is not None:
+            if cx - g_start >= 2:
+                glyph_centers.append(0.5 * (g_start + cx - 1))
+            g_start = None
+    if g_start is not None and col_has_ink.size - g_start >= 2:
+        glyph_centers.append(0.5 * (g_start + col_has_ink.size - 1))
+
+    if len(glyph_centers) < 4:
+        return None
+    pitches = np.diff(np.array(glyph_centers, dtype=np.float32))
+    # Ignore wide word spaces (e.g. between '1.428' and 'BTC')
+    med_p = float(np.median(pitches))
+    if med_p <= 1.0:
+        return None
+    char_pitches = pitches[pitches <= med_p * 1.45]
+    if char_pitches.size < 3:
+        return None
+    cv = float(np.std(char_pitches) / max(float(np.mean(char_pitches)), 1e-3))
+    if cv <= 0.16:
+        return "JetBrains Mono"
+    return None
+
+
 def sample_text_appearance(
     image: Image.Image,
     bounds: BoundingBox,
+    text: Optional[str] = None,
+    full_arr: Optional[np.ndarray] = None,
 ) -> tuple[SampledColors, int]:
     """
     Sample local background, peak-contrast foreground ink color (85th-95th
@@ -296,7 +689,11 @@ def sample_text_appearance(
     x2 = max(x1 + 1, min(img_w, int(round(bounds.x2))))
     y2 = max(y1 + 1, min(img_h, int(round(bounds.y2))))
 
-    arr = np.asarray(rgb_img, dtype=np.float32)
+    arr = (
+        full_arr.astype(np.float32)
+        if full_arr is not None
+        else np.asarray(rgb_img, dtype=np.float32)
+    )
     patch = arr[y1:y2, x1:x2]
 
     # Sample local background from a 2px exterior ring around the tight text box
@@ -330,3 +727,33 @@ def sample_text_appearance(
         ),
         weight_hint,
     )
+
+
+def sample_text_rich_appearance(
+    image: Image.Image,
+    bounds: BoundingBox,
+    text: str,
+    full_arr: Optional[np.ndarray] = None,
+) -> tuple[SampledColors, int, Optional[str], list[TextStyleRun]]:
+    """
+    Full typography extractor: returns `(sampled_colors, font_weight_hint,
+    font_family_hint, styled_runs)` for mixed-color text runs & monospace detection.
+    """
+    sampled, weight_hint = sample_text_appearance(
+        image, bounds, text=text, full_arr=full_arr
+    )
+    img_w, img_h = image.size
+    x1 = max(0, min(img_w - 1, int(round(bounds.x))))
+    y1 = max(0, min(img_h - 1, int(round(bounds.y))))
+    x2 = max(x1 + 1, min(img_w, int(round(bounds.x2))))
+    y2 = max(y1 + 1, min(img_h, int(round(bounds.y2))))
+    arr = (
+        full_arr
+        if full_arr is not None
+        else np.asarray(image.convert("RGB"), dtype=np.uint8)
+    )
+    patch = arr[y1:y2, x1:x2]
+    bg_rgb = _hex_to_rgb_vec(sampled.background_hex)
+    styled_runs = sample_text_styled_runs(patch, bg_rgb, text, sampled.foreground_hex)
+    family_hint = detect_monospace_font(patch, bg_rgb, text)
+    return sampled, weight_hint, family_hint, styled_runs
