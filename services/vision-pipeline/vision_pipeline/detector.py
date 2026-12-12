@@ -75,19 +75,42 @@ def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     unique_buckets = int(np.unique(packed).size)
     sec_std = _rgb_secondary_color_std(flat)
 
-    # Small square avatars (20-48 logical px) have fewer pixels so use slightly
-    # softer bucket thresholds while requiring genuine multi-hue (non-1D) color.
+    # Small square avatars (20-56 logical px) and dimmed modal avatars or tiny
+    # multi-color flag badges have fewer pixels / reduced contrast under scrims,
+    # so use calibrated bucket thresholds while requiring genuine multi-hue
+    # (non-1D) color spread.
     logical_max = max(h, w) / max(dpi_scale, 1.0)
-    if logical_max <= 56.0:
-        aspect = w / max(float(h), 1.0)
-        if not (0.75 <= aspect <= 1.35):
-            return False
-        return (
-            color_std >= 24.0
+    if logical_max <= 64.0:
+        if 0.75 <= aspect <= 1.35:
+            if (
+                color_std >= 24.0
+                and edge_density >= 0.08
+                and unique_buckets >= 16
+                and sec_std >= 11.0
+            ):
+                return True
+            # Dimmed portrait avatars under a dark modal backdrop (mean lum < 110)
+            mean_lum = float(np.mean(flat))
+            if (
+                mean_lum < 110.0
+                and color_std >= 13.0
+                and edge_density >= 0.05
+                and unique_buckets >= 10
+                and sec_std >= 6.5
+            ):
+                return True
+        # Tiny multi-color flags / emblems (e.g. US flag 24x18 or 28x20)
+        if (
+            logical_max <= 44.0
+            and 0.70 <= aspect <= 1.75
+            and color_std >= 26.0
             and edge_density >= 0.08
-            and unique_buckets >= 16
-            and sec_std >= 11.0
-        )
+            and unique_buckets >= 10
+            and sec_std >= 16.0
+        ):
+            return True
+        if logical_max <= 56.0:
+            return False
 
     return (
         color_std >= 38.0
@@ -505,8 +528,8 @@ def _extract_filled_primitives(
     bar_min_w = max(24, int(round(24 * dpi_scale)))
     bar_accent_min_w = max(14, int(round(14 * dpi_scale)))
     pill_min_h = max(16, int(round(16 * dpi_scale)))
-    pill_max_h = max(44, int(round(44 * dpi_scale)))
-    pill_min_w = max(36, int(round(36 * dpi_scale)))
+    pill_max_h = max(48, int(round(48 * dpi_scale)))
+    pill_min_w = max(28, int(round(28 * dpi_scale)))
     inp_min_h = max(28, int(round(28 * dpi_scale)))
     inp_max_h = max(56, int(round(56 * dpi_scale)))
 
@@ -544,7 +567,7 @@ def _extract_filled_primitives(
     # Pass 1: High-chroma accent mask (progress bar fills, colored pills, CTA buttons)
     chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
     dist_canvas = np.max(np.abs(farr - bg_arr), axis=2)
-    chroma_mask = np.where((chroma >= 24.0) & (dist_canvas >= 16.0), 255, 0).astype(
+    chroma_mask = np.where((chroma >= 20.0) & (dist_canvas >= 14.0), 255, 0).astype(
         np.uint8
     )
 
@@ -571,14 +594,14 @@ def _extract_filled_primitives(
                     )
             continue
 
-        # Colored status pill / badge / primary button
-        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2 and fill_ratio >= 0.68:
+        # Colored status pill / badge / primary button (including short badges like "Over")
+        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2 and fill_ratio >= 0.65:
             patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
             med = np.median(patch, axis=0)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
-            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 12.0:
                 # Allow inner text strokes while ensuring a uniform pill surface
-                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.52:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.50:
                     est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
                     radius = est_r if est_r > 0 else round(bh / 2.0, 2)
                     _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.86)
@@ -599,8 +622,11 @@ def _extract_filled_primitives(
             continue
         aspect = bw / max(float(bh), 1.0)
 
-        # Progress bar track (neutral gray or 2-tone track + fill bar)
-        if bar_min_h <= bh <= bar_max_h and bw >= bar_min_w and aspect >= 3.0:
+        # Progress bar track (neutral gray or 2-tone track + fill bar).
+        # Skip the top mobile status bar (y < 4.5% of height on portrait screens)
+        # so curved retina Wi-Fi arcs (e.g. 60x19) are not turned into solid bars.
+        in_mobile_status_bar = h > w * 1.4 and y < int(h * 0.045)
+        if not in_mobile_status_bar and bar_min_h <= bh <= bar_max_h and bw >= bar_min_w and aspect >= 3.0:
             patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
             if ext_med is not None:
@@ -621,16 +647,46 @@ def _extract_filled_primitives(
             )
             continue
 
-        # Neutral filled status pill / badge (e.g. subtle gray badge on white/dark card)
-        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
-            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+        # Neutral filled status pill / badge or elevated tooltip card
+        # (skip top mobile status bar so Wi-Fi/signal arcs stay crisp icons).
+        if not in_mobile_status_bar and pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
+            patch2d = farr[y : y + bh, x : x + bw]
+            patch = patch2d.reshape(-1, 3)
             med = np.median(patch, axis=0)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
-            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
-                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)) >= 0.55:
-                    est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+            if ext_med is not None:
+                ext_diff = float(np.linalg.norm(med - ext_med))
+                uniform_ratio = float(
+                    np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)
+                )
+                if ext_diff >= 14.0 and uniform_ratio >= 0.55:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
                     radius = est_r if est_r > 0 else round(bh / 2.0, 2)
                     _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.84)
+                elif (
+                    aspect >= 1.8
+                    and bw >= int(round(64 * dpi_scale))
+                    and uniform_ratio >= 0.60
+                ):
+                    border = np.concatenate(
+                        [
+                            patch2d[:2, :, :].reshape(-1, 3),
+                            patch2d[-2:, :, :].reshape(-1, 3),
+                            patch2d[:, :2, :].reshape(-1, 3),
+                            patch2d[:, -2:, :].reshape(-1, 3),
+                        ],
+                        axis=0,
+                    )
+                    border_distinct = float(
+                        np.mean(np.linalg.norm(border - med, axis=1) >= 10.0)
+                    )
+                    if border_distinct >= 0.40:
+                        est_r = _estimate_corner_radius(
+                            arr, x, y, bw, bh, dpi_scale=dpi_scale
+                        )
+                        _add_primitive(
+                            x, y, bw, bh, "CONTAINER", est_r if est_r > 0 else 8.0, conf=0.84
+                        )
 
     return primitives
 
@@ -934,6 +990,179 @@ def _extract_grouped_micro_icons(
     return micro_icons
 
 
+def _extract_donut_charts(
+    arr: np.ndarray,
+    dpi_scale: float,
+) -> list[DetectedElement]:
+    """
+    Detect multi-color circular donut/ring charts (hollow center surrounded by
+    high-chroma annular arcs) directly from chroma connected components so they
+    are reconstructed as editable native SVG arc charts instead of broken boxes.
+    """
+    import cv2  # type: ignore[import-not-found]
+    from vision_pipeline.vectorizer import is_donut_chart_patch
+
+    img_h, img_w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
+    mask = np.where(chroma >= 32.0, 255, 0).astype(np.uint8)
+
+    k_size = max(9, int(round(12 * dpi_scale)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(closed)
+    min_dim = max(64, int(round(76 * dpi_scale)))
+    max_dim = int(min(img_w, img_h) * 0.72)
+
+    donuts: list[DetectedElement] = []
+    idx = 0
+    for lbl in range(1, n_lbl):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if not (min_dim <= bw <= max_dim and min_dim <= bh <= max_dim):
+            continue
+        aspect = float(bw) / max(float(bh), 1.0)
+        if not (0.82 <= aspect <= 1.22):
+            continue
+
+        pad = max(4, int(round(4 * dpi_scale)))
+        px1 = max(0, x - pad)
+        py1 = max(0, y - pad)
+        px2 = min(img_w, x + bw + pad)
+        py2 = min(img_h, y + bh + pad)
+        patch = arr[py1:py2, px1:px2]
+        # Sample card background from the 4 corners of the donut bounding box
+        corners = np.array(
+            [patch[0, 0], patch[0, -1], patch[-1, 0], patch[-1, -1]], dtype=np.float32
+        )
+        bg_med = np.median(corners, axis=0)
+        bg_rgb = (int(round(bg_med[0])), int(round(bg_med[1])), int(round(bg_med[2])))
+        if not is_donut_chart_patch(patch, bg_rgb):
+            continue
+
+        donuts.append(
+            DetectedElement(
+                id=f"donut-{idx}",
+                kind="CHART",
+                bounds=BoundingBox(
+                    x=float(px1),
+                    y=float(py1),
+                    width=float(px2 - px1),
+                    height=float(py2 - py1),
+                ),
+                confidence=0.95,
+            )
+        )
+        idx += 1
+
+    return donuts
+
+
+def _extract_candlestick_charts(
+    arr: np.ndarray,
+    dpi_scale: float,
+    existing_elements: list[DetectedElement],
+) -> list[DetectedElement]:
+    """
+    Detect OHLC candlestick plot regions (repeating green/red candle bodies +
+    wicks + volume bars) inside large cards and crop tightly to the active plot
+    band (above timeframe selector buttons) so the candlestick chart compiles
+    to a single crisp editable SVG instead of shredded IMAGE blocks.
+    """
+    from vision_pipeline.vectorizer import is_candlestick_chart_patch
+
+    img_h, img_w = arr.shape[:2]
+    min_w = int(round(200 * dpi_scale))
+    min_h = int(round(130 * dpi_scale))
+
+    # Candidate host cards sorted smallest-first so we pick the tightest chart card.
+    # Reject tall full-phone/page containers (height > 55% of canvas or portrait aspect < 1.05).
+    candidates = sorted(
+        [
+            el.bounds
+            for el in existing_elements
+            if el.kind == "CONTAINER"
+            and el.bounds.width >= min_w
+            and el.bounds.height >= min_h
+            and el.bounds.height <= float(img_h) * 0.55
+            and (el.bounds.width / max(el.bounds.height, 1.0)) >= 1.05
+            and el.bounds.area < float(img_w * img_h) * 0.55
+        ],
+        key=lambda b: b.area,
+    )
+    if not candidates:
+        candidates = [
+            BoundingBox(x=0.0, y=0.0, width=float(img_w), height=float(img_h))
+        ]
+
+    charts: list[DetectedElement] = []
+    idx = 0
+    for box in candidates:
+        # Skip if already covers an extracted candlestick chart
+        if any(
+            ch.bounds.x >= box.x - 4
+            and ch.bounds.x2 <= box.x2 + 4
+            and ch.bounds.y >= box.y - 4
+            and ch.bounds.y2 <= box.y2 + 4
+            for ch in charts
+        ):
+            continue
+        x1 = max(0, int(round(box.x)))
+        y1 = max(0, int(round(box.y)))
+        x2 = min(img_w, int(round(box.x2)))
+        y2 = min(img_h, int(round(box.y2)))
+        patch = arr[y1:y2, x1:x2]
+        if patch.shape[0] < min_h or patch.shape[1] < min_w:
+            continue
+        inner = patch[6:-6, 6:-6] if patch.shape[0] > 16 and patch.shape[1] > 16 else patch
+        med = np.median(inner.reshape(-1, 3), axis=0)
+        bg_rgb = (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+        if not is_candlestick_chart_patch(patch, bg_rgb, dpi_scale=dpi_scale):
+            continue
+
+        # Trim tight around the active green/red candle + volume vertical band
+        # so timeframe selector tabs below the chart stay independent buttons.
+        rgb = patch.astype(np.float32)
+        bg_arr = np.array(bg_rgb, dtype=np.float32)
+        dist = np.linalg.norm(rgb - bg_arr, axis=2)
+        r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        active = (
+            ((g_ch > r_ch + 16.0) & (g_ch > b_ch + 6.0))
+            | ((r_ch > g_ch + 18.0) & (r_ch > b_ch + 8.0))
+        ) & (dist >= 16.0)
+        ys, xs = np.nonzero(active)
+        if ys.size < 40:
+            continue
+        pad_y = max(12, int(round(14 * dpi_scale)))
+        pad_x = max(8, int(round(10 * dpi_scale)))
+        cy1 = max(y1 + 4, y1 + int(ys.min()) - pad_y)
+        cy2 = min(y2 - 4, y1 + int(ys.max()) + max(6, int(round(6 * dpi_scale))))
+        cx1 = max(x1 + 4, x1 + int(xs.min()) - pad_x)
+        cx2 = min(x2 - 4, x1 + int(xs.max()) + pad_x)
+        if (cx2 - cx1) < min_w * 0.7 or (cy2 - cy1) < min_h * 0.6:
+            continue
+
+        charts.append(
+            DetectedElement(
+                id=f"candle-{idx}",
+                kind="CHART",
+                bounds=BoundingBox(
+                    x=float(cx1),
+                    y=float(cy1),
+                    width=float(cx2 - cx1),
+                    height=float(cy2 - cy1),
+                ),
+                confidence=0.95,
+            )
+        )
+        idx += 1
+
+    return charts
+
+
 class OpenCVContourDetector(ElementDetector):
     """
     Deterministic UI contour detector that works offline/CPU-only and in CI.
@@ -1000,7 +1229,12 @@ class OpenCVContourDetector(ElementDetector):
             seen_boxes.add(key)
 
             patch = arr[y : y + h, x : x + w]
+            in_mobile_status_bar = img_h > img_w * 1.4 and y < int(img_h * 0.055)
             kind = _classify_box(float(w), float(h), canvas_area, patch, dpi_scale=dpi_scale)
+            # Small wide arcs in the mobile status bar (e.g. 66x21 Wi-Fi top arc)
+            # must be classified as ICON, never as solid BUTTON/CONTAINER pills.
+            if in_mobile_status_bar and kind in ("BUTTON", "CONTAINER") and w <= int(round(56 * dpi_scale)) and h <= int(round(28 * dpi_scale)):
+                kind = "ICON"
             if kind == "BUTTON" and _is_bordered_input(arr, x, y, w, h, dpi_scale=dpi_scale):
                 kind = "INPUT"
             if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
@@ -1024,17 +1258,22 @@ class OpenCVContourDetector(ElementDetector):
             )
 
         # Merge dedicated 1px divider lines, filled primitives (progress bars,
-        # status pills, bordered inputs), and grouped micro-icons when OpenCV is available.
+        # status pills, bordered inputs), grouped micro-icons, and parametric
+        # donut / candlestick chart regions when OpenCV is available.
         try:
             primitives = _extract_filled_primitives(arr, canvas_bg_rgb, dpi_scale=dpi_scale)
             dividers = _extract_divider_lines(arr)
             micro_icons = _extract_grouped_micro_icons(
                 arr, dpi_scale, [el.bounds for el in elements]
             )
+            donut_charts = _extract_donut_charts(arr, dpi_scale)
+            candlestick_charts = _extract_candlestick_charts(arr, dpi_scale, elements)
         except ImportError:
             primitives = []
             dividers = []
             micro_icons = []
+            donut_charts = []
+            candlestick_charts = []
 
         # Avoid duplicating contour boxes that already match a primitive closely
         existing_boxes = [el.bounds for el in elements]
@@ -1061,6 +1300,14 @@ class OpenCVContourDetector(ElementDetector):
         for mi in micro_icons:
             elements.append(mi)
             existing_boxes.append(mi.bounds)
+
+        for dc in donut_charts:
+            elements.append(dc)
+            existing_boxes.append(dc.bounds)
+
+        for cc in candlestick_charts:
+            elements.append(cc)
+            existing_boxes.append(cc.bounds)
 
         # Keep divider lines that are not redundant perimeter borders of detected boxes
         for div in dividers:

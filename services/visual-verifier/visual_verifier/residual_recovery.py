@@ -1,0 +1,578 @@
+from __future__ import annotations
+
+from collections import deque
+from typing import Any, Optional
+
+import cv2  # type: ignore[import-not-found]
+import numpy as np
+from PIL import Image
+
+
+def _rgb_to_hex(rgb: np.ndarray) -> str:
+    r = max(0, min(255, int(round(float(rgb[0])))))
+    g = max(0, min(255, int(round(float(rgb[1])))))
+    b = max(0, min(255, int(round(float(rgb[2])))))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _estimate_dpi_scale(w: int, h: int) -> float:
+    if h > w * 1.4 and w >= 700:
+        return max(1.0, min(4.0, w / 430.0))
+    if w >= 2400 and h >= 1400:
+        return max(1.0, min(3.0, w / 1440.0))
+    return 1.0
+
+
+def _node_box(node: dict[str, Any]) -> tuple[float, float, float, float]:
+    b = node.get("bounds") or {}
+    x = float(b.get("x", 0.0))
+    y = float(b.get("y", 0.0))
+    w = float(b.get("width", 0.0))
+    h = float(b.get("height", 0.0))
+    return (x, y, x + w, y + h)
+
+
+def _walk_with_parents(
+    node: dict[str, Any],
+    parent: Optional[dict[str, Any]] = None,
+) -> list[tuple[dict[str, Any], Optional[dict[str, Any]]]]:
+    out: list[tuple[dict[str, Any], Optional[dict[str, Any]]]] = [(node, parent)]
+    for ch in node.get("children") or []:
+        if isinstance(ch, dict):
+            out.extend(_walk_with_parents(ch, node))
+    return out
+
+
+def _find_smallest_enclosing_frame(
+    root: dict[str, Any],
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+) -> dict[str, Any]:
+    cx, cy = x + w / 2.0, y + h / 2.0
+    best = root
+    best_area = float("inf")
+    for node, _ in _walk_with_parents(root):
+        if node.get("type") != "FRAME":
+            continue
+        nx1, ny1, nx2, ny2 = _node_box(node)
+        area = max(0.0, nx2 - nx1) * max(0.0, ny2 - ny1)
+        if nx1 <= cx <= nx2 and ny1 <= cy <= ny2 and nx2 - nx1 >= w and ny2 - ny1 >= h:
+            if area < best_area:
+                best = node
+                best_area = area
+    return best
+
+
+def _make_frame_node(
+    node_id: str,
+    name: str,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    fill_hex: str,
+    corner_radius: float = 0.0,
+    stroke_hex: Optional[str] = None,
+    parent_layout_mode: str = "NONE",
+) -> dict[str, Any]:
+    frame: dict[str, Any] = {
+        "id": node_id,
+        "name": name,
+        "type": "FRAME",
+        "bounds": {
+            "x": round(x, 2),
+            "y": round(y, 2),
+            "width": round(max(1.0, w), 2),
+            "height": round(max(1.0, h), 2),
+        },
+        "visible": True,
+        "opacity": 1.0,
+        "layoutMode": "NONE",
+        "fills": [{"type": "SOLID", "color": fill_hex}],
+        "children": [],
+    }
+    if corner_radius > 0:
+        frame["cornerRadius"] = round(corner_radius, 2)
+    if stroke_hex and stroke_hex.upper() != fill_hex.upper():
+        frame["strokes"] = [{"color": stroke_hex, "weight": 1, "align": "INSIDE"}]
+    if parent_layout_mode != "NONE":
+        frame["layoutPositioning"] = "ABSOLUTE"
+    return frame
+
+
+def _recover_missing_text_pills(
+    orig_arr: np.ndarray,
+    rend_arr: np.ndarray,
+    root: dict[str, Any],
+    dpi_scale: float,
+    recovered_ids: list[str],
+) -> None:
+    """
+    Detect subtle missing pill/badge backgrounds directly behind TEXT nodes
+    (e.g. 'Over' dark-red badge in Spending Analytics, '98,410.50' dark-green
+    price pill in Order Book) by comparing the immediate 2-4px ring around each
+    text node in `orig_arr` vs `rend_arr` and flood-filling the pill extent.
+    """
+    img_h, img_w = orig_arr.shape[:2]
+    all_pairs = _walk_with_parents(root)
+    idx_counter = 0
+
+    for node, parent in all_pairs:
+        if node.get("type") != "TEXT" or parent is None:
+            continue
+        chars = str(node.get("characters", "")).strip()
+        if not chars or len(chars) > 24:
+            continue
+        tx1, ty1, tx2, ty2 = _node_box(node)
+        tw, th = tx2 - tx1, ty2 - ty1
+        if tw < 12 or th < 8 or tw > 220 * dpi_scale or th > 48 * dpi_scale:
+            continue
+
+        px1, py1, px2, py2 = _node_box(parent)
+        p_area = max(1.0, (px2 - px1) * (py2 - py1))
+        # Skip text that is already tightly wrapped inside its own pill/button frame
+        if p_area < (tw * th) * 5.0:
+            continue
+
+        # Sample a 3px ring just outside the text box
+        r_pad = max(2, int(round(3 * dpi_scale)))
+        rx1 = max(0, int(round(tx1)) - r_pad)
+        ry1 = max(0, int(round(ty1)) - r_pad)
+        rx2 = min(img_w, int(round(tx2)) + r_pad)
+        ry2 = min(img_h, int(round(ty2)) + r_pad)
+        ix1 = max(0, int(round(tx1)))
+        iy1 = max(0, int(round(ty1)))
+        ix2 = min(img_w, int(round(tx2)))
+        iy2 = min(img_h, int(round(ty2)))
+        if rx2 - rx1 < 8 or ry2 - ry1 < 8:
+            continue
+
+        ring_mask = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
+        ring_mask[iy1 - ry1 : iy2 - ry1, ix1 - rx1 : ix2 - rx1] = False
+        if int(np.count_nonzero(ring_mask)) < 12:
+            continue
+
+        orig_ring = orig_arr[ry1:ry2, rx1:rx2][ring_mask]
+        rend_ring = rend_arr[ry1:ry2, rx1:rx2][ring_mask]
+        orig_med = np.median(orig_ring, axis=0)
+        rend_med = np.median(rend_ring, axis=0)
+
+        # Require uniform contrasting pill surface in orig vs rendered (tolerant
+        # of a thin contrasting border intersecting the outer edge of the ring).
+        if float(np.median(np.linalg.norm(orig_ring - orig_med, axis=1))) > 18.0:
+            continue
+        diff_ring = np.linalg.norm(orig_ring - rend_ring, axis=1)
+        if float(np.mean(diff_ring >= 11.0)) < 0.65:
+            continue
+        if float(np.linalg.norm(orig_med - rend_med)) < 11.0:
+            continue
+
+        # Flood-fill outward from the text perimeter within a bounded pill window
+        max_px = max(16, int(round(28 * dpi_scale)))
+        max_py = max(8, int(round(14 * dpi_scale)))
+        wx1 = max(0, ix1 - max_px)
+        wy1 = max(0, iy1 - max_py)
+        wx2 = min(img_w, ix2 + max_px)
+        wy2 = min(img_h, iy2 + max_py)
+        win = orig_arr[wy1:wy2, wx1:wx2]
+        wh, ww = win.shape[:2]
+
+        sim_mask = np.linalg.norm(win - orig_med, axis=2) <= 18.0
+        # Allow text interior pixels so flood-fill bridges across glyph strokes
+        sim_mask[iy1 - wy1 : iy2 - wy1, ix1 - wx1 : ix2 - wx1] = True
+
+        # Connected component containing the text center
+        num_l, labels, stats, _ = cv2.connectedComponentsWithStats(
+            sim_mask.astype(np.uint8) * 255
+        )
+        seed_y = max(0, min(wh - 1, (iy1 + iy2) // 2 - wy1))
+        seed_x = max(0, min(ww - 1, (ix1 + ix2) // 2 - wx1))
+        lbl = int(labels[seed_y, seed_x])
+        if lbl <= 0:
+            continue
+
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT]) + wx1
+        by = int(stats[lbl, cv2.CC_STAT_TOP]) + wy1
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+
+        # Verify bounded compact pill (must not have leaked into the whole card!)
+        if bw > tw + max_px * 1.85 or bh > th * 2.65 or bw < tw + 4 or bh < th + 4:
+            continue
+        if area < int(bw * bh * 0.68):
+            continue
+
+        # Check 1-2px outer rim for a crisp contrasting pill border (e.g. green border on 98,410.50)
+        stroke_hex: Optional[str] = None
+        if bx >= 1 and by >= 1 and bx + bw + 1 <= img_w and by + bh + 1 <= img_h:
+            rim = np.concatenate(
+                [
+                    orig_arr[by : by + 2, bx : bx + bw].reshape(-1, 3),
+                    orig_arr[by + bh - 2 : by + bh, bx : bx + bw].reshape(-1, 3),
+                    orig_arr[by : by + bh, bx : bx + 2].reshape(-1, 3),
+                    orig_arr[by : by + bh, bx + bw - 2 : bx + bw].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+            rim_d = np.linalg.norm(rim - orig_med, axis=1)
+            rim_rend = np.linalg.norm(rim - rend_med, axis=1)
+            distinct_rim = (rim_d >= 16.0) & (rim_rend >= 16.0)
+            if float(np.mean(distinct_rim)) >= 0.35:
+                stroke_hex = _rgb_to_hex(np.median(rim[distinct_rim], axis=0))
+
+        pill_id = f"res-pill-{idx_counter}"
+        idx_counter += 1
+        pill_frame = _make_frame_node(
+            node_id=pill_id,
+            name=f"{chars} Pill",
+            x=float(bx),
+            y=float(by),
+            w=float(bw),
+            h=float(bh),
+            fill_hex=_rgb_to_hex(orig_med),
+            corner_radius=round(min(bw, bh) / 2.0, 2),
+            stroke_hex=stroke_hex,
+            parent_layout_mode=str(parent.get("layoutMode", "NONE")),
+        )
+        children = parent.get("children")
+        if isinstance(children, list):
+            try:
+                pos = children.index(node)
+                children.insert(pos, pill_frame)
+            except ValueError:
+                children.insert(0, pill_frame)
+            recovered_ids.append(pill_id)
+
+
+def _recover_missing_icon_circles(
+    orig_arr: np.ndarray,
+    rend_arr: np.ndarray,
+    root: dict[str, Any],
+    dpi_scale: float,
+    recovered_ids: list[str],
+) -> None:
+    """
+    Detect subtle circular badge containers sitting behind icons (e.g. dark
+    circular rings behind AWS Cloud, Blue Bottle Coffee, or Swap's 'x' close
+    button) by probing radial annuli in `orig_arr` vs `rend_arr`.
+    """
+    img_h, img_w = orig_arr.shape[:2]
+    all_pairs = _walk_with_parents(root)
+    idx_counter = 0
+
+    for node, parent in all_pairs:
+        if node.get("type") != "VECTOR" or parent is None:
+            continue
+        ix1, iy1, ix2, iy2 = _node_box(node)
+        iw, ih = ix2 - ix1, iy2 - iy1
+        icon_dim = max(iw, ih)
+        if icon_dim < 12 or icon_dim > 64 * dpi_scale:
+            continue
+        if not (0.55 <= (iw / max(ih, 1.0)) <= 1.85):
+            continue
+
+        px1, py1, px2, py2 = _node_box(parent)
+        p_area = max(1.0, (px2 - px1) * (py2 - py1))
+        if p_area < (icon_dim * icon_dim) * 8.0:
+            continue
+
+        cx = 0.5 * (ix1 + ix2)
+        cy = 0.5 * (iy1 + iy2)
+        r_start = max(int(round(icon_dim * 0.58)), 6)
+        r_max = min(int(round(icon_dim * 1.85)), int(round(48 * dpi_scale)))
+        if (
+            cx - r_max - 4 < 0
+            or cy - r_max - 4 < 0
+            or cx + r_max + 4 >= img_w
+            or cy + r_max + 4 >= img_h
+        ):
+            continue
+
+        # Sample a 36-point ring at r_start + 2px to detect uniform circular badge fill
+        r_probe = r_start + max(2, int(round(2 * dpi_scale)))
+        angles = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+        xs_p = np.round(cx + r_probe * np.cos(angles)).astype(np.int32)
+        ys_p = np.round(cy + r_probe * np.sin(angles)).astype(np.int32)
+
+        orig_ring = orig_arr[ys_p, xs_p]
+        rend_ring = rend_arr[ys_p, xs_p]
+        orig_med = np.median(orig_ring, axis=0)
+        rend_med = np.median(rend_ring, axis=0)
+
+        if float(np.median(np.linalg.norm(orig_ring - orig_med, axis=1))) > 10.0:
+            continue
+        if float(np.linalg.norm(orig_med - rend_med)) < 8.0:
+            continue
+        if float(np.mean(np.linalg.norm(orig_ring - rend_ring, axis=1) >= 7.5)) < 0.72:
+            continue
+
+        # Expand radius outward until pixels transition back to the parent background
+        r_outer = r_probe
+        found_edge = False
+        for r_cur in range(r_probe + 1, r_max + 1):
+            xs_c = np.round(cx + r_cur * np.cos(angles)).astype(np.int32)
+            ys_c = np.round(cy + r_cur * np.sin(angles)).astype(np.int32)
+            ring_c = orig_arr[ys_c, xs_c]
+            match_ratio = float(
+                np.mean(np.linalg.norm(ring_c - orig_med, axis=1) <= 10.0)
+            )
+            if match_ratio >= 0.60:
+                r_outer = r_cur
+            else:
+                # Confirm pixels just outside r_outer match rendered parent bg
+                out_ratio = float(
+                    np.mean(np.linalg.norm(ring_c - rend_med, axis=1) <= 12.0)
+                )
+                if out_ratio >= 0.55:
+                    found_edge = True
+                break
+
+        if not found_edge or r_outer < r_probe + 2:
+            continue
+
+        # Verify the 4 square corners outside the circle match parent bg (proves circle!)
+        d_c = r_outer + 2
+        corners = orig_arr[
+            [int(round(cy - d_c)), int(round(cy - d_c)), int(round(cy + d_c)), int(round(cy + d_c))],
+            [int(round(cx - d_c)), int(round(cx + d_c)), int(round(cx - d_c)), int(round(cx + d_c))],
+        ]
+        if float(np.mean(np.linalg.norm(corners - rend_med, axis=1) <= 12.0)) < 0.75:
+            continue
+
+        circ_id = f"res-circ-{idx_counter}"
+        idx_counter += 1
+        diam = float(r_outer * 2)
+        circ_frame = _make_frame_node(
+            node_id=circ_id,
+            name="Icon Badge",
+            x=cx - float(r_outer),
+            y=cy - float(r_outer),
+            w=diam,
+            h=diam,
+            fill_hex=_rgb_to_hex(orig_med),
+            corner_radius=float(r_outer),
+            parent_layout_mode=str(parent.get("layoutMode", "NONE")),
+        )
+        children = parent.get("children")
+        if isinstance(children, list):
+            try:
+                pos = children.index(node)
+                children.insert(pos, circ_frame)
+            except ValueError:
+                children.insert(0, circ_frame)
+            recovered_ids.append(circ_id)
+
+
+def _recover_missing_dots(
+    orig_arr: np.ndarray,
+    rend_arr: np.ndarray,
+    root: dict[str, Any],
+    dpi_scale: float,
+    recovered_ids: list[str],
+) -> None:
+    """
+    Recover tiny high-contrast circular dots missed by contour/OCR detectors
+    (e.g. Swap numpad '.' decimal dot or active nav indicator dot) from the
+    residual error map `Δ = ||orig - rend||`.
+    """
+    img_h, img_w = orig_arr.shape[:2]
+    delta = np.linalg.norm(orig_arr - rend_arr, axis=2)
+
+    # Mask out existing TEXT/VECTOR/IMAGE boxes + FRAME perimeter borders
+    excl = np.zeros((img_h, img_w), dtype=bool)
+    pad = max(4, int(round(4 * dpi_scale)))
+    for node, _ in _walk_with_parents(root):
+        ntype = node.get("type")
+        x1, y1, x2, y2 = _node_box(node)
+        ix1 = max(0, int(round(x1)) - pad)
+        iy1 = max(0, int(round(y1)) - pad)
+        ix2 = min(img_w, int(round(x2)) + pad)
+        iy2 = min(img_h, int(round(y2)) + pad)
+        if ntype in ("TEXT", "VECTOR", "IMAGE"):
+            excl[iy1:iy2, ix1:ix2] = True
+        elif ntype == "FRAME":
+            bx1 = max(0, int(round(x1)))
+            by1 = max(0, int(round(y1)))
+            bx2 = min(img_w, int(round(x2)))
+            by2 = min(img_h, int(round(y2)))
+            bp = max(3, int(round(3 * dpi_scale)))
+            excl[max(0, by1 - bp) : min(img_h, by1 + bp), bx1:bx2] = True
+            excl[max(0, by2 - bp) : min(img_h, by2 + bp), bx1:bx2] = True
+            excl[by1:by2, max(0, bx1 - bp) : min(img_w, bx1 + bp)] = True
+            excl[by1:by2, max(0, bx2 - bp) : min(img_w, bx2 + bp)] = True
+
+    dot_mask = (delta >= 48.0) & ~excl
+    if int(np.count_nonzero(dot_mask)) == 0:
+        return
+
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(dot_mask.astype(np.uint8) * 255)
+    min_d = max(4, int(round(3.5 * dpi_scale)))
+    max_d = max(14, int(round(12 * dpi_scale)))
+    idx_counter = 0
+
+    for lbl in range(1, n_lbl):
+        dx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        dy = int(stats[lbl, cv2.CC_STAT_TOP])
+        dw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        dh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if not (min_d <= dw <= max_d and min_d <= dh <= max_d):
+            continue
+        if not (0.68 <= (dw / max(float(dh), 1.0)) <= 1.45):
+            continue
+        if area < int(dw * dh * 0.52):
+            continue
+
+        patch = orig_arr[dy : dy + dh, dx : dx + dw]
+        dot_px = patch[dot_mask[dy : dy + dh, dx : dx + dw]]
+        if dot_px.size == 0:
+            continue
+        med = np.median(dot_px, axis=0)
+        if float(np.median(np.linalg.norm(dot_px - med, axis=1))) > 36.0:
+            continue
+
+        parent = _find_smallest_enclosing_frame(root, float(dx), float(dy), float(dw), float(dh))
+        dot_id = f"res-dot-{idx_counter}"
+        idx_counter += 1
+        dot_frame = _make_frame_node(
+            node_id=dot_id,
+            name="Indicator Dot",
+            x=float(dx),
+            y=float(dy),
+            w=float(dw),
+            h=float(dh),
+            fill_hex=_rgb_to_hex(med),
+            corner_radius=round(min(dw, dh) / 2.0, 2),
+            parent_layout_mode=str(parent.get("layoutMode", "NONE")),
+        )
+        children = parent.get("children")
+        if isinstance(children, list):
+            children.append(dot_frame)
+            recovered_ids.append(dot_id)
+        if idx_counter >= 6:
+            break
+
+
+def _recover_missing_modal_sheet(
+    orig_arr: np.ndarray,
+    rend_arr: np.ndarray,
+    root: dict[str, Any],
+    dpi_scale: float,
+    recovered_ids: list[str],
+) -> None:
+    """
+    Detect a missing full-width rounded bottom-sheet modal container (e.g.
+    Swap's '#131722' bottom sheet sitting over a dimmed '#0B0E14' canvas) by
+    checking for a large uniform-fill residual band anchored to the lower half.
+    """
+    img_h, img_w = orig_arr.shape[:2]
+    if img_h < img_w * 1.2:
+        return
+
+    delta = np.linalg.norm(orig_arr - rend_arr, axis=2)
+    # Exclude areas already covered by non-root FRAME fills
+    covered = np.zeros((img_h, img_w), dtype=bool)
+    for node, parent in _walk_with_parents(root):
+        if parent is None:
+            continue
+        if node.get("type") == "FRAME" and node.get("fills"):
+            x1, y1, x2, y2 = _node_box(node)
+            covered[
+                max(0, int(round(y1))) : min(img_h, int(round(y2))),
+                max(0, int(round(x1))) : min(img_w, int(round(x2))),
+            ] = True
+
+    sheet_mask = (delta >= 7.5) & (delta <= 45.0) & ~covered
+    # Scan rows from top (y >= 12% of height) for the start of a full-width modal surface
+    y_start_min = int(img_h * 0.12)
+    y_start_max = int(img_h * 0.45)
+    row_cov = np.mean(sheet_mask, axis=1)
+    sheet_top: Optional[int] = None
+    for y in range(y_start_min, y_start_max):
+        if row_cov[y] >= 0.62:
+            # Verify sustained coverage over next 24 rows (not a thin divider)
+            if float(np.mean(row_cov[y : min(img_h, y + 24)])) >= 0.45:
+                sheet_top = y
+                break
+    if sheet_top is None:
+        return
+
+    # Confirm the sheet surface extends through the lower half of the screen
+    lower_band = sheet_mask[sheet_top:, :]
+    if float(np.mean(lower_band)) < 0.25:
+        return
+
+    sheet_pixels = orig_arr[sheet_top:, :][lower_band]
+    if sheet_pixels.size < 200:
+        return
+    med = np.median(sheet_pixels, axis=0)
+    if float(np.median(np.linalg.norm(sheet_pixels - med, axis=1))) > 10.0:
+        return
+
+    # Ensure root doesn't already have a full-width frame starting near sheet_top
+    for ch in root.get("children") or []:
+        if isinstance(ch, dict) and ch.get("type") == "FRAME":
+            cx1, cy1, cx2, cy2 = _node_box(ch)
+            if (cx2 - cx1) >= img_w * 0.85 and abs(cy1 - sheet_top) <= 40:
+                return
+
+    sheet_id = "res-sheet-0"
+    rad = round(min(32.0 * dpi_scale, 48.0), 1)
+    sheet_frame = _make_frame_node(
+        node_id=sheet_id,
+        name="Modal Sheet",
+        x=0.0,
+        y=float(sheet_top),
+        w=float(img_w),
+        h=float(img_h - sheet_top),
+        fill_hex=_rgb_to_hex(med),
+        corner_radius=rad,
+        parent_layout_mode=str(root.get("layoutMode", "NONE")),
+    )
+    sheet_frame["cornerRadius"] = {
+        "topLeft": rad,
+        "topRight": rad,
+        "bottomRight": 0.0,
+        "bottomLeft": 0.0,
+    }
+    children = root.get("children")
+    if isinstance(children, list):
+        children.insert(0, sheet_frame)
+        recovered_ids.append(sheet_id)
+
+
+def recover_missing_residuals(
+    original_img: Image.Image,
+    rendered_img: Image.Image,
+    ir_doc: dict[str, Any],
+) -> list[str]:
+    """
+    Closed-loop residual recovery pass (`Δ = |Original - Rendered|`):
+    Inspects the visual difference between the original screenshot and the
+    composited IR preview to automatically recover missing subtle pills behind
+    text, circular icon containers, tiny indicator/decimal dots, and modal
+    bottom sheets. Modifies `ir_doc` in place and returns recovered node IDs.
+    """
+    root = ir_doc.get("root")
+    if not isinstance(root, dict):
+        return []
+
+    orig_rgb = original_img.convert("RGB")
+    rend_rgb = rendered_img.convert("RGB")
+    if rend_rgb.size != orig_rgb.size:
+        rend_rgb = rend_rgb.resize(orig_rgb.size, Image.Resampling.BILINEAR)
+
+    orig_arr = np.asarray(orig_rgb, dtype=np.float32)
+    rend_arr = np.asarray(rend_rgb, dtype=np.float32)
+    img_w, img_h = orig_rgb.size
+    dpi_scale = _estimate_dpi_scale(img_w, img_h)
+
+    recovered_ids: list[str] = []
+    _recover_missing_modal_sheet(orig_arr, rend_arr, root, dpi_scale, recovered_ids)
+    _recover_missing_text_pills(orig_arr, rend_arr, root, dpi_scale, recovered_ids)
+    _recover_missing_icon_circles(orig_arr, rend_arr, root, dpi_scale, recovered_ids)
+    _recover_missing_dots(orig_arr, rend_arr, root, dpi_scale, recovered_ids)
+    return recovered_ids

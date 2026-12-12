@@ -131,7 +131,7 @@ def _pt(x: float, y: float) -> tuple[int, int]:
     return (int(round(x * s)), int(round(y * s)))
 
 
-def _rasterize_template(name: str) -> np.ndarray:
+def _rasterize_template(name: str) -> tuple[np.ndarray, float]:
     """Rasterize a canonical 24x24 Lucide icon onto a 32x32 binary mask."""
     canvas = np.zeros((_TMPL_SIZE, _TMPL_SIZE), dtype=np.uint8)
     t = 2
@@ -270,15 +270,19 @@ def _rasterize_template(name: str) -> np.ndarray:
     return _normalize_mask(canvas > 64)
 
 
-def _normalize_mask(mask_bool: np.ndarray) -> np.ndarray:
-    """Tight-crop a binary mask and center-fit onto a 32x32 grid preserving aspect."""
+def _normalize_mask(mask_bool: np.ndarray) -> tuple[np.ndarray, float]:
+    """
+    Tight-crop a binary mask and center-fit onto a 32x32 grid preserving aspect.
+    Returns `(normalized_mask_u8, tight_aspect_ratio)`.
+    """
     ys, xs = np.nonzero(mask_bool)
     if ys.size < 4:
-        return np.zeros((_TMPL_SIZE, _TMPL_SIZE), dtype=np.uint8)
+        return np.zeros((_TMPL_SIZE, _TMPL_SIZE), dtype=np.uint8), 1.0
     crop = (mask_bool[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]).astype(
         np.uint8
     ) * 255
     ch, cw = crop.shape
+    aspect = float(cw) / max(float(ch), 1.0)
     target = _TMPL_SIZE - 4
     scale = min(target / float(cw), target / float(ch))
     nw = max(1, min(target, int(round(cw * scale))))
@@ -288,7 +292,7 @@ def _normalize_mask(mask_bool: np.ndarray) -> np.ndarray:
     oy = (_TMPL_SIZE - nh) // 2
     ox = (_TMPL_SIZE - nw) // 2
     out[oy : oy + nh, ox : ox + nw] = (resized >= 96).astype(np.uint8) * 255
-    return out
+    return out, aspect
 
 
 @dataclass(frozen=True)
@@ -297,6 +301,7 @@ class _IconTemplate:
     mask: np.ndarray
     dist_map: np.ndarray
     fill_ratio: float
+    aspect_ratio: float
 
 
 @dataclass(frozen=True)
@@ -316,7 +321,7 @@ def _get_templates() -> list[_IconTemplate]:
         return _COMPILED_TEMPLATES
     templates: list[_IconTemplate] = []
     for name in _ICON_SVG_BODIES:
-        mask = _rasterize_template(name)
+        mask, aspect = _rasterize_template(name)
         if int(np.count_nonzero(mask)) < 4:
             continue
         inv = (mask == 0).astype(np.uint8)
@@ -326,7 +331,8 @@ def _get_templates() -> list[_IconTemplate]:
                 name=name,
                 mask=mask,
                 dist_map=dist_map,
-                fill_ratio=float(np.mean(mask > 0)),
+                fill_ratio=float(np.mean(mask[2:-2, 2:-2] > 0)),
+                aspect_ratio=aspect,
             )
         )
     _COMPILED_TEMPLATES = templates
@@ -342,6 +348,15 @@ def render_lucide_svg(icon_name: str, color_hex: str, width: int, height: int) -
     )
 
 
+def _fg_secondary_color_std(pixels: np.ndarray) -> float:
+    if pixels.shape[0] < 9:
+        return 0.0
+    centered = pixels - np.mean(pixels, axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(float(pixels.shape[0]), 1.0)
+    eigvals = np.linalg.eigvalsh(cov)
+    return float(np.sqrt(max(0.0, float(eigvals[1]))))
+
+
 def match_lucide_icon(
     patch: np.ndarray,
     bg_rgb: tuple[int, int, int],
@@ -349,11 +364,12 @@ def match_lucide_icon(
 ) -> Optional[IconMatchResult]:
     """
     Match a cropped monochrome UI icon RGB patch against the local 24x24
-    Lucide SVG template library using symmetric Chamfer distance + dilated IoU.
+    Lucide SVG template library using a strict pixel-IoU gate + bidirectional
+    1px hit-rate + symmetric Chamfer distance + aspect ratio agreement.
 
-    Only returns a match when similarity >= `min_score` and the patch is
-    predominantly monochrome (so multi-color brand logos like NVIDIA/Apple/BTC
-    keep their custom traced or cropped appearance).
+    Only returns a match when the icon closely matches the template pixels
+    (zero false swaps on brand logos or custom nav icons like Apple, apex,
+    Starbucks, Markets, Profile, Contactless, or Home outlines).
     """
     if patch.ndim != 3 or patch.shape[2] < 3:
         return None
@@ -384,17 +400,22 @@ def match_lucide_icon(
         return None
 
     fg_pixels = rgb[mask_raw]
+    # Reject multi-color logos/icons so they preserve their true colors via
+    # multi-layer vector tracing instead of monochrome Lucide replacement.
+    if _fg_secondary_color_std(fg_pixels) >= 14.0:
+        return None
+
     med_rgb = np.median(fg_pixels, axis=0)
     fg_hex = rgb_to_hex(int(med_rgb[0]), int(med_rgb[1]), int(med_rgb[2]))
 
-    norm_mask = _normalize_mask(mask_raw)
+    norm_mask, q_aspect = _normalize_mask(mask_raw)
     if int(np.count_nonzero(norm_mask)) < 8:
         return None
 
     # Tight-cropped fill ratio cleanly separates solid filled badges/logos
     # (circle = 0.78, square = 1.0) from stroke-based Lucide icons (~0.12-0.44).
     tight_fill = float(np.mean(norm_mask[2:-2, 2:-2] > 0))
-    if tight_fill > 0.54:
+    if tight_fill > 0.50:
         return None
 
     inv_q = (norm_mask == 0).astype(np.uint8)
@@ -407,22 +428,39 @@ def match_lucide_icon(
     best_score = 0.0
 
     for tmpl in _get_templates():
-        if abs(tight_fill - tmpl.fill_ratio) > 0.24:
+        if abs(tight_fill - tmpl.fill_ratio) > 0.16:
             continue
+        if abs(q_aspect - tmpl.aspect_ratio) > 0.28:
+            continue
+
         t_bool = tmpl.mask > 0
+        # Hard non-dilated pixel-IoU gate prevents busy templates like
+        # 'settings', 'calendar', 'layout-grid', 'eye', or 'briefcase' from
+        # hijacking unrelated icons or brand logos.
+        inter = int(np.count_nonzero(q_bool & t_bool))
+        union = int(np.count_nonzero(q_bool | t_bool))
+        raw_iou = float(inter) / max(float(union), 1.0)
+        if raw_iou < 0.45:
+            continue
+
         # Symmetric Chamfer distance (lower = better, 0 = identical)
         d_q2t = float(np.mean(tmpl.dist_map[q_bool]))
         d_t2q = float(np.mean(q_dist[t_bool]))
         chamfer = 0.5 * (d_q2t + d_t2q)
-        chamfer_sim = float(np.exp(-chamfer / 2.6))
+        if chamfer > 1.25:
+            continue
+        chamfer_sim = float(np.exp(-chamfer / 2.2))
 
-        # Dilated tolerance IoU handles 1px vs 2px stroke thickness differences
+        # Bidirectional 1px-tolerance hit-rate: BOTH query and template must
+        # closely cover each other (eliminates subset/superset false matches).
         t_dil = cv2.dilate(tmpl.mask, kernel3, iterations=1) > 0
         hit_q = float(np.mean(t_dil[q_bool]))
         hit_t = float(np.mean(q_dil[t_bool]))
+        if hit_q < 0.85 or hit_t < 0.85:
+            continue
         f1 = (2.0 * hit_q * hit_t) / max(hit_q + hit_t, 1e-6)
 
-        score = 0.55 * chamfer_sim + 0.45 * f1
+        score = 0.30 * raw_iou + 0.35 * chamfer_sim + 0.35 * f1
         if score > best_score:
             best_score = score
             best_name = tmpl.name

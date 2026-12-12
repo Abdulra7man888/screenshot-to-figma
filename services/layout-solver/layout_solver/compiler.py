@@ -86,7 +86,9 @@ def _normalize_sibling_row_font_sizes(children: list[dict[str, Any]]) -> None:
             continue
         sizes = [float(n.get("fontSize", 14.0)) for n in row]
         min_s, max_s = min(sizes), max(sizes)
-        if min_s > 0 and (max_s / min_s) <= 1.5:
+        all_short_keys = all(len(str(n.get("characters", "")).strip()) <= 2 for n in row)
+        max_ratio = 1.9 if all_short_keys else 1.5
+        if min_s > 0 and (max_s / min_s) <= max_ratio:
             snapped = round(float(median(sizes)) * 2.0) / 2.0
             for n in row:
                 n["fontSize"] = snapped
@@ -172,7 +174,12 @@ class IRCompiler:
                     if el and el.colors
                     else "#0F172A"
                 )
-                return {
+                font_family = (
+                    el.font_family_hint
+                    if el and el.font_family_hint
+                    else "Inter"
+                )
+                text_dict: dict[str, Any] = {
                     "id": node.id,
                     "name": name,
                     "type": "TEXT",
@@ -180,13 +187,28 @@ class IRCompiler:
                     "visible": True,
                     "opacity": 1.0,
                     "characters": characters,
-                    "fontFamily": "Inter",
+                    "fontFamily": font_family,
                     "fontWeight": font_weight,
                     "fontSize": font_size,
                     "lineHeight": {"unit": "AUTO"},
                     "textAutoResize": text_auto_resize,
                     "color": color,
                 }
+                if el and el.styled_runs:
+                    text_dict["styledRanges"] = [
+                        {
+                            "start": run.start,
+                            "end": run.end,
+                            **({"color": run.color} if run.color else {}),
+                            **(
+                                {"fontWeight": run.font_weight}
+                                if run.font_weight is not None
+                                else {}
+                            ),
+                        }
+                        for run in el.styled_runs
+                    ]
+                return text_dict
 
             if node.kind == "IMAGE":
                 asset_id = f"asset-{node.id}"
@@ -253,7 +275,20 @@ class IRCompiler:
                 fills.append({"type": "SOLID", "color": bg_hex})
             elif node.element and node.element.colors:
                 bg_hex = node.element.colors.background_hex
-                fills.append({"type": "SOLID", "color": bg_hex})
+                grad = node.element.colors.gradient
+                if grad is not None and len(grad.stops) >= 2:
+                    fills.append(
+                        {
+                            "type": "GRADIENT_LINEAR",
+                            "angle": grad.angle,
+                            "stops": [
+                                {"position": s.position, "color": s.color}
+                                for s in grad.stops
+                            ],
+                        }
+                    )
+                else:
+                    fills.append({"type": "SOLID", "color": bg_hex})
 
             compiled_children = [compile_node(child) for child in node.children]
             _normalize_sibling_row_font_sizes(compiled_children)
@@ -285,6 +320,18 @@ class IRCompiler:
                     frame_dict["cornerRadius"] = round(
                         float(node.element.corner_radius), 2
                     )
+                if node.element.colors and node.element.colors.drop_shadow is not None:
+                    ds = node.element.colors.drop_shadow
+                    hc = ds.color.lstrip("#")
+                    sr, sg, sb = int(hc[0:2], 16), int(hc[2:4], 16), int(hc[4:6], 16)
+                    frame_dict["effects"] = [
+                        {
+                            "type": "DROP_SHADOW",
+                            "color": f"rgba({sr}, {sg}, {sb}, {ds.opacity})",
+                            "offset": {"x": ds.offset_x, "y": ds.offset_y},
+                            "radius": ds.radius,
+                        }
+                    ]
 
             if layout and layout.layout_mode != "NONE":
                 frame_dict["primaryAxisAlignItems"] = (

@@ -72,3 +72,28 @@ def test_grouped_micro_icons_recovers_multi_bar_analytics_icon() -> None:
         94.0 <= el.bounds.x <= 104.0 and 18.0 <= el.bounds.width <= 28.0
         for el in found
     )
+
+
+def test_pixel_iou_gate_rejects_unrelated_custom_logo_from_lucide_templates() -> None:
+    # Draw a custom asymmetric apple-like emblem on dark card background
+    img = Image.new("RGB", (48, 48), "#151822")
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([10, 14, 28, 38], fill="#FFFFFF")
+    draw.ellipse([20, 14, 38, 38], fill="#FFFFFF")
+    draw.ellipse([30, 18, 42, 30], fill="#151822")  # bite cutout
+    draw.line([(24, 14), (28, 6)], fill="#FFFFFF", width=3)
+
+    res = match_lucide_icon(np.asarray(img, dtype=np.uint8), (21, 24, 34))
+    assert res is None
+
+
+def test_bezier_vectorizer_emits_smooth_cubic_curves_for_curved_icon() -> None:
+    from vision_pipeline.vectorizer import vectorize_icon
+
+    img = Image.new("RGB", (40, 40), "#0F172A")
+    ImageDraw.Draw(img).ellipse([6, 6, 33, 33], outline="#38BDF8", width=4)
+    res = vectorize_icon(np.asarray(img, dtype=np.uint8), (15, 23, 42))
+    assert res is not None
+    svg, fg_hex = res
+    assert " C " in svg
+    assert fg_hex == "#38BDF8"

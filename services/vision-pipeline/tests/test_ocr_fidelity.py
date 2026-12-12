@@ -227,3 +227,43 @@ def test_deduplicate_ocr_regions_prefers_longer_or_higher_confidence_match() -> 
     )
     assert len(deduped) == 1
     assert deduped[0].text == "Overview"
+
+
+def test_deduplicate_ocr_stitches_horizontal_tile_seam_fragments() -> None:
+    deduped = _deduplicate_ocr_regions(
+        [
+            OCRRegion(
+                text="Last active: Today, 14:02 · Tota",
+                bounds=BoundingBox(x=60, y=500, width=360, height=18),
+                confidence=0.94,
+            ),
+            OCRRegion(
+                text="14:02 · Total triggers: 12",
+                bounds=BoundingBox(x=310, y=500, width=260, height=18),
+                confidence=0.95,
+            ),
+            OCRRegion(
+                text="Every 28th · 50% Savings, 30% E",
+                bounds=BoundingBox(x=60, y=560, width=350, height=18),
+                confidence=0.93,
+            ),
+            OCRRegion(
+                text="30% ETF, 20% Spend",
+                bounds=BoundingBox(x=340, y=560, width=210, height=18),
+                confidence=0.95,
+            ),
+        ]
+    )
+    assert [r.text for r in deduped] == [
+        "Last active: Today, 14:02 · Total triggers: 12",
+        "Every 28th · 50% Savings, 30% ETF, 20% Spend",
+    ]
+    assert deduped[0].bounds.x == pytest.approx(60.0)
+    assert deduped[0].bounds.x2 == pytest.approx(570.0)
+
+
+def test_normalize_ocr_spacing_strips_leading_magnifier_q_before_search() -> None:
+    assert (
+        _normalize_ocr_spacing("QSearch metrics, projects...")
+        == "Search metrics, projects..."
+    )

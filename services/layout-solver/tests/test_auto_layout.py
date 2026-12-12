@@ -288,3 +288,25 @@ def test_multi_row_multi_column_table_card_groups_into_vertical_stack_of_horizon
         "row1-pill",
         "row1-bar",
     ]
+
+
+def test_left_aligned_wide_text_in_card_is_not_shifted_to_center() -> None:
+    # Wide card (x=40..640) holding a single left-aligned rule text (left_pad=16, right_pad=26)
+    card = BoundingBox(x=40, y=100, width=600, height=56)
+    rule_text = BoundingBox(x=56, y=118, width=558, height=20)
+
+    layout = infer_auto_layout(card, [rule_text])
+    assert layout.layout_mode == "HORIZONTAL"
+    assert layout.primary_axis_align_items == "MIN"
+    assert layout.counter_axis_align_items == "CENTER"
+
+
+def test_auto_layout_drift_guard_falls_back_to_none_on_misaligned_column() -> None:
+    # Vertical children with wildly different horizontal x-offsets (x=20 vs x=260)
+    # cannot be represented without huge counter-axis drift -> must fall back to NONE.
+    card = BoundingBox(x=0, y=0, width=400, height=200)
+    top_left = BoundingBox(x=20, y=20, width=100, height=24)
+    bottom_right = BoundingBox(x=260, y=100, width=100, height=24)
+
+    layout = infer_auto_layout(card, [top_left, bottom_right])
+    assert layout.layout_mode == "NONE"

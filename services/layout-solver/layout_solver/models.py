@@ -39,11 +39,38 @@ class BoundingBox(BaseModel):
         return self.width * self.height
 
 
+class GradientStopHint(BaseModel):
+    position: float = Field(ge=0.0, le=1.0)
+    color: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class LinearGradientHint(BaseModel):
+    angle: float
+    stops: list[GradientStopHint] = Field(min_length=2)
+
+
+class DropShadowHint(BaseModel):
+    color: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    opacity: float = Field(ge=0.0, le=1.0)
+    offset_x: float = 0.0
+    offset_y: float = 4.0
+    radius: float = Field(ge=0.0)
+
+
+class TextStyleRun(BaseModel):
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+    color: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    font_weight: Optional[int] = Field(default=None, ge=100, le=900)
+
+
 class SampledColors(BaseModel):
     background_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
     foreground_hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
     stroke_hex: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     is_gradient: bool = False
+    gradient: Optional[LinearGradientHint] = None
+    drop_shadow: Optional[DropShadowHint] = None
 
 
 class OCRRegion(BaseModel):
@@ -64,6 +91,8 @@ class DetectedElement(BaseModel):
     svg_path: Optional[str] = None
     icon_name: Optional[str] = None
     font_weight_hint: Optional[int] = Field(default=None, ge=100, le=900)
+    font_family_hint: Optional[str] = None
+    styled_runs: list[TextStyleRun] = Field(default_factory=list)
     parent_id: Optional[str] = None
     children_ids: list[str] = Field(default_factory=list)
 

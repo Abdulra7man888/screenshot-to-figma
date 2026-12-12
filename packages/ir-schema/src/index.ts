@@ -263,6 +263,14 @@ export const LineHeightSchema = z.union([
 ]);
 export type LineHeight = z.infer<typeof LineHeightSchema>;
 
+export const TextStyleRangeSchema = z.object({
+  start: z.number().int().nonnegative(),
+  end: z.number().int().positive(),
+  color: ColorSchema.optional(),
+  fontWeight: z.number().int().min(100).max(900).optional(),
+});
+export type TextStyleRange = z.infer<typeof TextStyleRangeSchema>;
+
 export const TextNodeSchema = BaseNodeSchema.extend({
   type: z.literal("TEXT"),
   characters: z.string(),
@@ -278,6 +286,7 @@ export const TextNodeSchema = BaseNodeSchema.extend({
   textCase: TextCaseSchema.optional(),
   textAutoResize: TextAutoResizeSchema.optional(),
   color: ColorSchema.optional(),
+  styledRanges: z.array(TextStyleRangeSchema).optional(),
 });
 export type TextNode = z.infer<typeof TextNodeSchema>;
 

@@ -214,6 +214,13 @@ LineHeight = Union[
 ]
 
 
+class TextStyleRange(BaseModel):
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+    color: Optional[Color] = None
+    fontWeight: Optional[int] = Field(default=None, ge=100, le=900)
+
+
 class TextNode(BaseNode):
     type: Literal["TEXT"] = "TEXT"
     characters: str
@@ -229,6 +236,7 @@ class TextNode(BaseNode):
     textCase: Optional[TextCase] = None
     textAutoResize: Optional[TextAutoResize] = None
     color: Optional[Color] = None
+    styledRanges: Optional[list[TextStyleRange]] = None
 
 
 class ImageNode(BaseNode):
