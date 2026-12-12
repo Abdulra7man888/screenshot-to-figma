@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw
 
 from visual_verifier.renderer import PillowPreviewRenderer
 from visual_verifier.repair import VisualVerifier
+from visual_verifier.residual_recovery import recover_missing_residuals
 
 
 def _to_png_bytes(img: Image.Image) -> bytes:
@@ -94,6 +95,15 @@ def test_residual_recovery_restores_missing_pill_circle_dot_and_improves_ssim() 
     assert any(nid.startswith("res-pill-") for nid in result.repaired_node_ids)
     assert any(nid.startswith("res-circ-") for nid in result.repaired_node_ids)
     assert any(nid.startswith("res-dot-") for nid in result.repaired_node_ids)
+
+    # Verify the recovered pill wraps and reparents the TEXT node with centered Auto Layout
+    card_children = result.ir_doc["root"]["children"][0]["children"]
+    pill = next(c for c in card_children if c["id"].startswith("res-pill-"))
+    assert pill["layoutMode"] == "HORIZONTAL"
+    assert pill["primaryAxisAlignItems"] == "CENTER"
+    assert pill["counterAxisAlignItems"] == "CENTER"
+    assert [ch["id"] for ch in pill["children"]] == ["txt-over"]
+    assert all(c["id"] != "txt-over" for c in card_children)
 
 
 def test_renderer_supports_linear_gradient_and_inline_svg_arcs() -> None:
@@ -202,3 +212,188 @@ def test_modal_sheet_recovery_avoids_spurious_text_pills() -> None:
 
     assert "res-sheet-0" in result.repaired_node_ids
     assert not any(nid.startswith("res-pill-") for nid in result.repaired_node_ids)
+
+
+def test_pill_recovery_rejects_low_contrast_and_continuous_diff_row_strips() -> None:
+    # Dark IDE canvas (#0D1117) with:
+    # 1. A subtle low-contrast highlight (#161B22, delta ~15 < 22) around "40"
+    # 2. A high-contrast full-width red diff row (#3B1820, delta ~47 >= 22) behind "42"
+    img = Image.new("RGB", (500, 160), "#0D1117")
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([20, 20, 80, 44], radius=10, fill="#161B22")
+    draw.rectangle([10, 80, 490, 108], fill="#3B1820")
+
+    rend = Image.new("RGB", (500, 160), "#0D1117")
+    ir_doc = {
+        "version": "1.0",
+        "canvas": {"width": 500.0, "height": 160.0, "backgroundColor": "#0D1117"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root",
+            "type": "FRAME",
+            "bounds": {"x": 0.0, "y": 0.0, "width": 500.0, "height": 160.0},
+            "visible": True,
+            "opacity": 1.0,
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#0D1117"}],
+            "children": [
+                {
+                    "id": "ln-40",
+                    "name": "40",
+                    "type": "TEXT",
+                    "bounds": {"x": 34.0, "y": 25.0, "width": 20.0, "height": 14.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "characters": "40",
+                    "fontFamily": "JetBrains Mono",
+                    "fontSize": 12.0,
+                    "color": "#94A3B8",
+                },
+                {
+                    "id": "ln-42",
+                    "name": "42",
+                    "type": "TEXT",
+                    "bounds": {"x": 34.0, "y": 87.0, "width": 20.0, "height": 14.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "characters": "42",
+                    "fontFamily": "JetBrains Mono",
+                    "fontSize": 12.0,
+                    "color": "#94A3B8",
+                },
+            ],
+        },
+    }
+
+    recovered = recover_missing_residuals(img, rend, ir_doc)
+    assert not any(nid.startswith("res-pill-") for nid in recovered)
+
+
+def test_desktop_centered_modal_scrim_recovery_emits_scrim_beneath_modal() -> None:
+    # Landscape desktop screenshot with dimmed #B3B3B2 perimeter (lum ~179)
+    # framing a centered white modal card (width = 50% of 800 = 400px)
+    img = Image.new("RGB", (800, 500), "#B3B3B2")
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([200, 100, 600, 400], radius=12, fill="#FFFFFF")
+
+    ir_doc = {
+        "version": "1.0",
+        "canvas": {"width": 800.0, "height": 500.0, "backgroundColor": "#FFFFFF"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root Canvas",
+            "type": "FRAME",
+            "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 500.0},
+            "visible": True,
+            "opacity": 1.0,
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#FFFFFF"}],
+            "children": [
+                {
+                    "id": "bg-nav",
+                    "name": "Navbar",
+                    "type": "FRAME",
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 48.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "layoutMode": "NONE",
+                    "fills": [{"type": "SOLID", "color": "#FFFFFF"}],
+                    "children": [],
+                },
+                {
+                    "id": "modal-card",
+                    "name": "Payment Modal",
+                    "type": "FRAME",
+                    "bounds": {"x": 200.0, "y": 100.0, "width": 400.0, "height": 300.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "layoutMode": "NONE",
+                    "cornerRadius": 12.0,
+                    "fills": [{"type": "SOLID", "color": "#FFFFFF"}],
+                    "children": [],
+                },
+            ],
+        },
+    }
+
+    rend = PillowPreviewRenderer().render(ir_doc)
+    recovered = recover_missing_residuals(img, rend, ir_doc)
+
+    assert "res-scrim-0" in recovered
+    root_children = ir_doc["root"]["children"]
+    scrim_idx = next(i for i, c in enumerate(root_children) if c["id"] == "res-scrim-0")
+    modal_idx = next(i for i, c in enumerate(root_children) if c["id"] == "modal-card")
+    assert scrim_idx < modal_idx
+
+    scrim = root_children[scrim_idx]
+    assert scrim["type"] == "FRAME"
+    assert scrim["opacity"] == 0.5
+    assert scrim["fills"] == [{"type": "SOLID", "color": "#0F172A"}]
+    assert scrim["bounds"] == {"x": 0.0, "y": 0.0, "width": 800.0, "height": 500.0}
+
+    # Verify a normal bright-white landscape page (no dimmed perimeter) emits NO scrim
+    bright_img = Image.new("RGB", (800, 500), "#FFFFFF")
+    ImageDraw.Draw(bright_img).rounded_rectangle([200, 100, 600, 400], radius=12, fill="#F8FAFC")
+    bright_doc = {
+        "version": "1.0",
+        "canvas": {"width": 800.0, "height": 500.0, "backgroundColor": "#FFFFFF"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root Canvas",
+            "type": "FRAME",
+            "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 500.0},
+            "visible": True,
+            "opacity": 1.0,
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#FFFFFF"}],
+            "children": [],
+        },
+    }
+    bright_rec = recover_missing_residuals(bright_img, bright_img, bright_doc)
+    assert "res-scrim-0" not in bright_rec
+
+
+def test_light_bottom_sheet_recovery_and_edge_pill_rejection() -> None:
+    # Portrait product screen with light-gray top backdrop (#D5D7DC) and crisp
+    # white bottom sheet (#FFFFFF, delta ~68 RGB) with price text near left edge
+    img = Image.new("RGB", (390, 844), "#D5D7DC")
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([0, 310, 390, 844], radius=24, fill="#FFFFFF")
+
+    ir_doc = {
+        "version": "1.0",
+        "canvas": {"width": 390.0, "height": 844.0, "backgroundColor": "#D5D7DC"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root Canvas",
+            "type": "FRAME",
+            "bounds": {"x": 0.0, "y": 0.0, "width": 390.0, "height": 844.0},
+            "visible": True,
+            "opacity": 1.0,
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#D5D7DC"}],
+            "children": [
+                {
+                    "id": "price-txt",
+                    "name": "$144.00 $180.00",
+                    "type": "TEXT",
+                    "bounds": {"x": 18.0, "y": 410.0, "width": 170.0, "height": 26.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "characters": "$144.00 $180.00",
+                    "fontFamily": "Inter",
+                    "fontSize": 22.0,
+                    "fontWeight": 700,
+                    "color": "#0F172A",
+                }
+            ],
+        },
+    }
+    rend = PillowPreviewRenderer().render(ir_doc)
+    recovered = recover_missing_residuals(img, rend, ir_doc)
+    assert "res-sheet-0" in recovered
+    assert not any(nid.startswith("res-pill-") for nid in recovered)

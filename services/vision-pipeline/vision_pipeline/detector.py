@@ -3,12 +3,13 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Sequence
 from typing import Optional
 
 import numpy as np
 from PIL import Image
 
-from vision_pipeline.models import BoundingBox, DetectedElement, ElementKind
+from vision_pipeline.models import BoundingBox, DetectedElement, ElementKind, OCRRegion
 
 
 class ElementDetector(ABC):
@@ -170,11 +171,59 @@ def _is_circular_avatar(
     return float(np.linalg.norm(center_px - corner_med)) >= 20.0
 
 
+def _max_foreground_component_x_span(active: np.ndarray) -> int:
+    """
+    Return the widest horizontal bounding span (in pixels) of any single
+    8-connected foreground component in boolean mask `active`.
+    """
+    if not np.any(active):
+        return 0
+    try:
+        import cv2  # type: ignore[import-not-found]
+
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(
+            active.astype(np.uint8) * 255, connectivity=8
+        )
+        if num_labels <= 1:
+            return 0
+        return int(np.max(stats[1:, cv2.CC_STAT_WIDTH]))
+    except ImportError:
+        h, w = active.shape
+        visited = np.zeros((h, w), dtype=bool)
+        ys, xs = np.nonzero(active)
+        best_span = 0
+        neighbors = (
+            (-1, -1), (-1, 0), (-1, 1),
+            (0, -1),           (0, 1),
+            (1, -1),  (1, 0),  (1, 1),
+        )
+        for sy, sx in zip(ys.tolist(), xs.tolist()):
+            if visited[sy, sx]:
+                continue
+            visited[sy, sx] = True
+            q: deque[tuple[int, int]] = deque([(sy, sx)])
+            min_x = max_x = sx
+            while q:
+                cy, cx = q.popleft()
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                for dy_o, dx_o in neighbors:
+                    ny, nx = cy + dy_o, cx + dx_o
+                    if 0 <= ny < h and 0 <= nx < w and active[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        q.append((ny, nx))
+            best_span = max(best_span, max_x - min_x + 1)
+        return best_span
+
+
 def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     """
     Detect dark-mode or light-mode line/area charts and compact sparklines whose
-    interior is mostly uniform background with a foreground/accent curve
-    spanning horizontally with non-trivial vertical variation.
+    interior is mostly uniform background with a connected foreground/accent
+    curve, polyline, or axis spanning >= 25% of `inner_w` with non-trivial
+    vertical variation.
     """
     h, w, _ = patch.shape
     min_w_full = int(round(100 * dpi_scale))
@@ -234,6 +283,13 @@ def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
         return False
     y_std = float(np.std(ys.astype(np.float32)))
     if y_std < float(h) * 0.08:
+        return False
+
+    # Require at least one connected foreground component (curve, polyline, or
+    # axis) spanning >= 25% of inner_w so disconnected nav icons or text words
+    # on a diff strip never hallucinate as a chart.
+    max_comp_span = _max_foreground_component_x_span(active)
+    if float(max_comp_span) < float(inner_w) * 0.25:
         return False
 
     return True
@@ -342,12 +398,139 @@ def _is_solid_flat_rect(patch: np.ndarray) -> bool:
     return float(np.mean(np.linalg.norm(corners - med, axis=1) <= 22.0)) >= 0.75
 
 
+def _cluster_coords(values: Sequence[float], tol: float = 4.0) -> list[float]:
+    """Group sorted 1D coordinates within `tol` pixels and return cluster centers."""
+    if not values:
+        return []
+    ordered = sorted(values)
+    clusters: list[list[float]] = [[ordered[0]]]
+    for v in ordered[1:]:
+        if v - clusters[-1][-1] <= tol:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [sum(c) / float(len(c)) for c in clusters]
+
+
+def _mark_grid_cells(
+    boxes: Sequence[tuple[int, int, int, int]],
+    size_tol: int = 4,
+    edge_gap_tol: int = 2,
+) -> set[int]:
+    """
+    Identify 2D grid tessellations (e.g. weekly calendar grids, data grids) of
+    >= 4 rectangles with matching width (±4px) and height (±4px) sharing edges
+    (gap <= 2px) across >= 2 rows and >= 2 columns. Returns the set of box
+    indices that belong to a 2D grid and must be forced to `CONTAINER`.
+    """
+    n = len(boxes)
+    if n < 4:
+        return set()
+
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for i in range(n):
+        x1, y1, w1, h1 = boxes[i]
+        for j in range(i + 1, n):
+            x2, y2, w2, h2 = boxes[j]
+            if abs(w1 - w2) > size_tol or abs(h1 - h2) > size_tol:
+                continue
+            # Horizontally adjacent on same row (sharing left/right edge)
+            horiz_adj = (
+                abs(y1 - y2) <= size_tol
+                and (
+                    abs((x1 + w1) - x2) <= edge_gap_tol
+                    or abs((x2 + w2) - x1) <= edge_gap_tol
+                )
+            )
+            # Vertically adjacent in same column (sharing top/bottom edge)
+            vert_adj = (
+                abs(x1 - x2) <= size_tol
+                and (
+                    abs((y1 + h1) - y2) <= edge_gap_tol
+                    or abs((y2 + h2) - y1) <= edge_gap_tol
+                )
+            )
+            if horiz_adj or vert_adj:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    visited = [False] * n
+    grid_indices: set[int] = set()
+    components: list[list[int]] = []
+
+    for i in range(n):
+        if visited[i] or not adj[i]:
+            continue
+        comp: list[int] = []
+        q: deque[int] = deque([i])
+        visited[i] = True
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if not visited[nxt]:
+                    visited[nxt] = True
+                    q.append(nxt)
+        components.append(comp)
+        if len(comp) >= 4:
+            rows = _cluster_coords([float(boxes[k][1]) for k in comp], tol=float(size_tol))
+            cols = _cluster_coords([float(boxes[k][0]) for k in comp], tol=float(size_tol))
+            if len(rows) >= 2 and len(cols) >= 2:
+                grid_indices.update(comp)
+
+    # Also catch interrupted rows of the same 2D grid (e.g. a calendar row
+    # separated from another row by event cards) where multiple edge-sharing
+    # strips of matching (w ± 4, h ± 4) cells align across >= 2 shared columns
+    # and >= 2 distinct rows.
+    remaining_strips = [
+        comp for comp in components if len(comp) >= 2 and not any(k in grid_indices for k in comp)
+    ]
+    if remaining_strips:
+        # Group all edge-sharing components (both already-marked and remaining)
+        # by matching representative (w, h)
+        all_strips = [comp for comp in components if len(comp) >= 2]
+        for comp in remaining_strips:
+            rep_w = float(np.median([boxes[k][2] for k in comp]))
+            rep_h = float(np.median([boxes[k][3] for k in comp]))
+            comp_xs = _cluster_coords([float(boxes[k][0]) for k in comp], tol=float(size_tol))
+            same_size_members: list[int] = []
+            for other in all_strips:
+                ow = float(np.median([boxes[k][2] for k in other]))
+                oh = float(np.median([boxes[k][3] for k in other]))
+                if abs(rep_w - ow) <= size_tol and abs(rep_h - oh) <= size_tol:
+                    same_size_members.extend(other)
+            if len(same_size_members) >= 4:
+                rows = _cluster_coords(
+                    [float(boxes[k][1]) for k in same_size_members], tol=float(size_tol)
+                )
+                other_xs = _cluster_coords(
+                    [float(boxes[k][0]) for k in same_size_members if k not in comp],
+                    tol=float(size_tol),
+                )
+                shared_cols = sum(
+                    1
+                    for cx in comp_xs
+                    if any(abs(cx - ox) <= float(size_tol) for ox in other_xs)
+                )
+                if len(rows) >= 2 and shared_cols >= 2:
+                    grid_indices.update(comp)
+
+    return grid_indices
+
+
 def _classify_box(
     width: float,
     height: float,
     canvas_area: float,
     patch: np.ndarray,
     dpi_scale: float = 1.0,
+    *,
+    x: Optional[float] = None,
+    y: Optional[float] = None,
+    img_w: Optional[int] = None,
+    img_h: Optional[int] = None,
+    has_contrasting_fill: Optional[bool] = None,
+    has_ocr_or_icon_child: Optional[bool] = None,
 ) -> ElementKind:
     area = width * height
     aspect = width / max(height, 1.0)
@@ -371,14 +554,25 @@ def _classify_box(
         )
     ):
         return "ICON"
+
+    in_chrome_band = False
+    if y is not None and img_h is not None and img_h > 0:
+        if y <= float(img_h) * 0.10:
+            in_chrome_band = True
+        if img_w is not None and img_h > img_w * 1.4 and y >= float(img_h) * 0.85:
+            in_chrome_band = True
+
     if (
-        area < canvas_area * 0.6
+        not in_chrome_band
+        and area < canvas_area * 0.6
         and width >= 55.0 * dpi_scale
         and height >= 22.0 * dpi_scale
         and _is_chart_region(patch, dpi_scale=dpi_scale)
     ):
         return "CHART"
     if btn_min_h <= height <= btn_max_h and aspect >= 1.6 and area < canvas_area * 0.25:
+        if has_contrasting_fill is False and not has_ocr_or_icon_child:
+            return "CONTAINER"
         return "BUTTON"
     return "CONTAINER"
 
@@ -459,11 +653,66 @@ def _is_bordered_input(
     return True
 
 
-def _extract_divider_lines(arr: np.ndarray) -> list[DetectedElement]:
+def _divider_overlaps_ocr_band(
+    lx: float,
+    ly: float,
+    lw: float,
+    lh: float,
+    ocr_boxes: Sequence[BoundingBox],
+    min_y_overlap: float = 0.30,
+) -> bool:
     """
-    Detect thin 1px-3px horizontal (width >= 60) and vertical (height >= 60)
-    divider lines using directional morphological opening on subtle luminance/RGB
-    gradients, capturing table row separators, header borders, and sidebar dividers.
+    Return True if a 1px-3px horizontal divider's vertical band overlaps an OCR
+    text bounding box (`y_overlap / lh > 0.30`) within the same horizontal span.
+    """
+    if lh <= 0.0 or not ocr_boxes:
+        return False
+    lx2 = lx + lw
+    ly2 = ly + lh
+    for ob in ocr_boxes:
+        if min(lx2, ob.x2) <= max(lx, ob.x):
+            continue
+        y_ov = min(ly2, ob.y2) - max(ly, ob.y)
+        if y_ov > 0.0 and (y_ov / max(lh, 1.0)) > min_y_overlap:
+            return True
+    return False
+
+
+def _divider_flush_with_container(
+    lx: float,
+    ly: float,
+    lw: float,
+    container_boxes: Sequence[BoundingBox],
+    edge_tol: float = 6.0,
+) -> bool:
+    """
+    Return True if a horizontal divider aligns flush with the left and right
+    edges of an enclosing container box.
+    """
+    lx2 = lx + lw
+    for cb in container_boxes:
+        if cb.width < 60.0 or cb.height <= 6.0:
+            continue
+        if (
+            cb.y <= ly <= cb.y2
+            and abs(lx - cb.x) <= edge_tol
+            and abs(lx2 - cb.x2) <= edge_tol
+        ):
+            return True
+    return False
+
+
+def _extract_divider_lines(
+    arr: np.ndarray,
+    container_boxes: Sequence[BoundingBox] = (),
+    ocr_boxes: Sequence[BoundingBox] = (),
+) -> list[DetectedElement]:
+    """
+    Detect thin 1px-3px horizontal and vertical (height >= 60) divider lines
+    using directional morphological opening on >= 12.0 RGB gradients, requiring
+    horizontal dividers to span >= max(60, int(w * 0.15)) (or sit flush with an
+    enclosing container's left/right edges) and rejecting horizontal divider noise
+    overlapping OCR text bands.
     """
     import cv2  # type: ignore[import-not-found]
 
@@ -472,11 +721,11 @@ def _extract_divider_lines(arr: np.ndarray) -> list[DetectedElement]:
     dividers: list[DetectedElement] = []
     idx = 0
 
-    # Horizontal divider lines: thin 1-3px stripe contrasting with both above & below
+    # Horizontal divider lines: thin 1-3px stripe contrasting (>= 12.0 RGB) with both above & below
     if h >= 8 and w >= 60:
         h_mask = np.zeros((h, w), dtype=np.uint8)
-        diff_up2 = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2) >= 8.0
-        diff_dn2 = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2) >= 8.0
+        diff_up2 = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2) >= 12.0
+        diff_dn2 = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2) >= 12.0
         h_mask[2:-2, :] = np.where(diff_up2 & diff_dn2, 255, 0).astype(np.uint8)
 
         h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
@@ -484,34 +733,44 @@ def _extract_divider_lines(arr: np.ndarray) -> list[DetectedElement]:
         # Bridge 1-3px crossings where a vertical divider intersects a horizontal divider
         h_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
         h_joined = cv2.morphologyEx(h_opened, cv2.MORPH_CLOSE, h_bridge)
+        min_horiz_w = max(60, int(w * 0.15))
         num_labels, _, stats, _ = cv2.connectedComponentsWithStats(h_joined)
         for label in range(1, num_labels):
             lx = int(stats[label, cv2.CC_STAT_LEFT])
             ly = int(stats[label, cv2.CC_STAT_TOP])
             lw = int(stats[label, cv2.CC_STAT_WIDTH])
             lh = int(stats[label, cv2.CC_STAT_HEIGHT])
-            if 1 <= lh <= 3 and lw >= 60:
-                dividers.append(
-                    DetectedElement(
-                        id=f"div-{idx}",
-                        kind="CONTAINER",
-                        bounds=BoundingBox(
-                            x=float(lx),
-                            y=float(ly),
-                            width=float(lw),
-                            height=float(lh),
-                        ),
-                        confidence=0.82,
-                        corner_radius=None,
-                    )
+            if not (1 <= lh <= 3 and lw >= 60):
+                continue
+            if lw < min_horiz_w and not _divider_flush_with_container(
+                float(lx), float(ly), float(lw), container_boxes
+            ):
+                continue
+            if _divider_overlaps_ocr_band(
+                float(lx), float(ly), float(lw), float(lh), ocr_boxes
+            ):
+                continue
+            dividers.append(
+                DetectedElement(
+                    id=f"div-{idx}",
+                    kind="CONTAINER",
+                    bounds=BoundingBox(
+                        x=float(lx),
+                        y=float(ly),
+                        width=float(lw),
+                        height=float(lh),
+                    ),
+                    confidence=0.82,
+                    corner_radius=None,
                 )
-                idx += 1
+            )
+            idx += 1
 
-    # Vertical divider lines: thin 1-3px stripe contrasting with both left & right
+    # Vertical divider lines: thin 1-3px stripe contrasting (>= 12.0 RGB) with both left & right
     if w >= 8 and h >= 60:
         v_mask = np.zeros((h, w), dtype=np.uint8)
-        diff_l2 = np.max(np.abs(farr[:, 2:-2] - farr[:, :-4]), axis=2) >= 8.0
-        diff_r2 = np.max(np.abs(farr[:, 2:-2] - farr[:, 4:]), axis=2) >= 8.0
+        diff_l2 = np.max(np.abs(farr[:, 2:-2] - farr[:, :-4]), axis=2) >= 12.0
+        diff_r2 = np.max(np.abs(farr[:, 2:-2] - farr[:, 4:]), axis=2) >= 12.0
         v_mask[:, 2:-2] = np.where(diff_l2 & diff_r2, 255, 0).astype(np.uint8)
 
         v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
@@ -722,7 +981,7 @@ def _extract_filled_primitives(
                 uniform_ratio = float(
                     np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)
                 )
-                if ext_diff >= 14.0 and uniform_ratio >= 0.55:
+                if ext_diff >= 18.0 and uniform_ratio >= 0.55:
                     est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
                     radius = est_r if est_r > 0 else round(bh / 2.0, 2)
                     _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.84)
@@ -1662,7 +1921,11 @@ class OpenCVContourDetector(ElementDetector):
         self.min_height = min_height
         self.max_canvas_coverage = max_canvas_coverage
 
-    def detect(self, image: Image.Image) -> list[DetectedElement]:
+    def detect(
+        self,
+        image: Image.Image,
+        ocr_regions: Sequence[OCRRegion] = (),
+    ) -> list[DetectedElement]:
         arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
         img_h, img_w, _ = arr.shape
         canvas_area = float(img_w * img_h)
@@ -1689,11 +1952,10 @@ class OpenCVContourDetector(ElementDetector):
         except ImportError:
             raw_boxes = _extract_boxes_numpy(arr)
 
-        elements: list[DetectedElement] = []
+        refined_boxes: list[tuple[int, int, int, int]] = []
         seen_boxes: set[tuple[int, int, int, int]] = set()
-
-        for idx, (x, y, w, h) in enumerate(
-            sorted(raw_boxes, key=lambda b: (b[1], b[0], -b[2] * b[3]))
+        for x, y, w, h in sorted(
+            raw_boxes, key=lambda b: (b[1], b[0], -b[2] * b[3])
         ):
             if w < self.min_width or h < self.min_height:
                 continue
@@ -1710,16 +1972,77 @@ class OpenCVContourDetector(ElementDetector):
             if key in seen_boxes:
                 continue
             seen_boxes.add(key)
+            refined_boxes.append(key)
 
+        # Detect 2D grid tessellations BEFORE semantic classification so empty
+        # calendar/table grid cells are forced to CONTAINER instead of BUTTON/INPUT.
+        grid_indices = _mark_grid_cells(refined_boxes)
+        icon_max_dim = 48.0 * dpi_scale
+        ocr_boxes = [reg.bounds for reg in ocr_regions]
+
+        elements: list[DetectedElement] = []
+        for idx, (x, y, w, h) in enumerate(refined_boxes):
             patch = arr[y : y + h, x : x + w]
             in_mobile_status_bar = img_h > img_w * 1.4 and y < int(img_h * 0.055)
-            kind = _classify_box(float(w), float(h), canvas_area, patch, dpi_scale=dpi_scale)
-            # Small wide arcs in the mobile status bar (e.g. 66x21 Wi-Fi top arc)
-            # must be classified as ICON, never as solid BUTTON/CONTAINER pills.
-            if in_mobile_status_bar and kind in ("BUTTON", "CONTAINER") and w <= int(round(56 * dpi_scale)) and h <= int(round(28 * dpi_scale)):
-                kind = "ICON"
-            if kind == "BUTTON" and _is_bordered_input(arr, x, y, w, h, dpi_scale=dpi_scale):
-                kind = "INPUT"
+
+            if idx in grid_indices:
+                kind: ElementKind = "CONTAINER"
+            else:
+                ext_med = _sample_exterior_ring_median(arr, x, y, w, h)
+                inner_p = (
+                    patch[2:-2, 2:-2]
+                    if (h > 6 and w > 6)
+                    else patch
+                )
+                inner_med = np.median(
+                    inner_p.reshape(-1, 3).astype(np.float32), axis=0
+                )
+                has_contrasting_fill = (
+                    ext_med is not None
+                    and float(np.linalg.norm(inner_med - ext_med)) >= 18.0
+                )
+                has_ocr_child = any(
+                    x < (ob.x + ob.width * 0.5) < (x + w)
+                    and y < (ob.y + ob.height * 0.5) < (y + h)
+                    for ob in ocr_boxes
+                )
+                has_icon_child = any(
+                    oi != idx
+                    and ow <= icon_max_dim
+                    and oh <= icon_max_dim
+                    and ox >= x
+                    and oy >= y
+                    and (ox + ow) <= (x + w)
+                    and (oy + oh) <= (y + h)
+                    for oi, (ox, oy, ow, oh) in enumerate(refined_boxes)
+                )
+                kind = _classify_box(
+                    float(w),
+                    float(h),
+                    canvas_area,
+                    patch,
+                    dpi_scale=dpi_scale,
+                    x=float(x),
+                    y=float(y),
+                    img_w=img_w,
+                    img_h=img_h,
+                    has_contrasting_fill=has_contrasting_fill,
+                    has_ocr_or_icon_child=(has_ocr_child or has_icon_child),
+                )
+                # Small wide arcs in the mobile status bar (e.g. 66x21 Wi-Fi top arc)
+                # must be classified as ICON, never as solid BUTTON/CONTAINER pills.
+                if (
+                    in_mobile_status_bar
+                    and kind in ("BUTTON", "CONTAINER")
+                    and w <= int(round(56 * dpi_scale))
+                    and h <= int(round(28 * dpi_scale))
+                ):
+                    kind = "ICON"
+                if kind in ("BUTTON", "CONTAINER") and _is_bordered_input(
+                    arr, x, y, w, h, dpi_scale=dpi_scale
+                ):
+                    kind = "INPUT"
+
             if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
                 radius = float(min(w, h)) / 2.0
             else:
@@ -1743,9 +2066,12 @@ class OpenCVContourDetector(ElementDetector):
         # Merge dedicated 1px divider lines, filled primitives (progress bars,
         # status pills, bordered inputs), grouped micro-icons, and parametric
         # donut / candlestick chart regions when OpenCV is available.
+        container_boxes = [el.bounds for el in elements if el.kind == "CONTAINER"]
         try:
             primitives = _extract_filled_primitives(arr, canvas_bg_rgb, dpi_scale=dpi_scale)
-            dividers = _extract_divider_lines(arr)
+            dividers = _extract_divider_lines(
+                arr, container_boxes=container_boxes, ocr_boxes=ocr_boxes
+            )
             micro_icons = _extract_grouped_micro_icons(
                 arr, dpi_scale, [el.bounds for el in elements]
             )
@@ -1761,6 +2087,23 @@ class OpenCVContourDetector(ElementDetector):
             donut_charts = []
             candlestick_charts = []
             connectors = []
+
+        # Force any primitive belonging to a 2D grid tessellation to CONTAINER
+        if primitives:
+            combined_tuples = list(refined_boxes) + [
+                (
+                    int(round(p.bounds.x)),
+                    int(round(p.bounds.y)),
+                    int(round(p.bounds.width)),
+                    int(round(p.bounds.height)),
+                )
+                for p in primitives
+            ]
+            combined_grid = _mark_grid_cells(combined_tuples)
+            base_len = len(refined_boxes)
+            for p_idx, prim in enumerate(primitives):
+                if (base_len + p_idx) in combined_grid and prim.kind in ("BUTTON", "INPUT"):
+                    prim.kind = "CONTAINER"
 
         # Avoid duplicating contour boxes that already match a primitive closely
         existing_boxes = [el.bounds for el in elements]
@@ -1974,8 +2317,30 @@ class OmniParserDetector(ElementDetector):
             ix, iy = int(round(bx)), int(round(by))
             iw, ih = max(1, int(round(bw))), max(1, int(round(bh)))
             patch = arr[iy : min(img_h, iy + ih), ix : min(img_w, ix + iw)]
-            kind = _classify_box(float(iw), float(ih), canvas_area, patch, dpi_scale=dpi_scale)
-            if kind == "BUTTON" and _is_bordered_input(arr, ix, iy, iw, ih, dpi_scale=dpi_scale):
+            ext_med = _sample_exterior_ring_median(arr, ix, iy, iw, ih)
+            inner_p = patch[2:-2, 2:-2] if (ih > 6 and iw > 6) else patch
+            inner_med = (
+                np.median(inner_p.reshape(-1, 3).astype(np.float32), axis=0)
+                if inner_p.size > 0
+                else np.zeros(3, dtype=np.float32)
+            )
+            has_contrasting_fill = (
+                ext_med is not None
+                and float(np.linalg.norm(inner_med - ext_med)) >= 18.0
+            )
+            kind = _classify_box(
+                float(iw),
+                float(ih),
+                canvas_area,
+                patch,
+                dpi_scale=dpi_scale,
+                x=float(ix),
+                y=float(iy),
+                img_w=img_w,
+                img_h=img_h,
+                has_contrasting_fill=has_contrasting_fill,
+            )
+            if kind in ("BUTTON", "CONTAINER") and _is_bordered_input(arr, ix, iy, iw, ih, dpi_scale=dpi_scale):
                 kind = "INPUT"
             radius = (
                 float(min(iw, ih)) / 2.0

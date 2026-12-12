@@ -318,3 +318,50 @@ def test_compiler_syncs_button_symbol_label_and_vertical_column_fonts() -> None:
     a3 = find_by_id(doc["root"], "amt-3")
     assert a1 is not None and a2 is not None and a3 is not None
     assert a1["fontSize"] == a2["fontSize"] == a3["fontSize"]
+
+
+def test_compiler_sets_rtl_right_alignment_for_arabic_text_nodes() -> None:
+    extraction = VisionExtractionResult(
+        image_width=400,
+        image_height=200,
+        canvas_background_hex="#FFFFFF",
+        elements=[
+            DetectedElement(
+                id="ar-title",
+                kind="TEXT",
+                bounds=BoundingBox(x=180, y=20, width=180, height=28),
+                confidence=0.96,
+                text="إعدادات الحساب",
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+            ),
+            DetectedElement(
+                id="ar-mixed",
+                kind="TEXT",
+                bounds=BoundingBox(x=180, y=64, width=180, height=24),
+                confidence=0.95,
+                text="مفتاح API",
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+            ),
+            DetectedElement(
+                id="en-label",
+                kind="TEXT",
+                bounds=BoundingBox(x=20, y=110, width=140, height=20),
+                confidence=0.98,
+                text="Account Settings",
+                colors=SampledColors(
+                    background_hex="#FFFFFF", foreground_hex="#0F172A"
+                ),
+            ),
+        ],
+        root_element_ids=["ar-title", "ar-mixed", "en-label"],
+    )
+
+    doc = IRCompiler().compile(extraction)
+    by_id = {c["id"]: c for c in doc["root"]["children"]}
+    assert by_id["ar-title"].get("textAlignHorizontal") == "RIGHT"
+    assert by_id["ar-mixed"].get("textAlignHorizontal") == "RIGHT"
+    assert by_id["en-label"].get("textAlignHorizontal") != "RIGHT"

@@ -588,14 +588,22 @@ class PillowPreviewRenderer(PreviewRenderer):
                                     width=stroke_w,
                                 )
                     else:
+                        node_opacity = float(node.get("opacity", 1.0))
+                        fill_op = fill.get("opacity") if fill else None
+                        eff_op = (
+                            node_opacity * float(fill_op)
+                            if fill_op is not None
+                            else node_opacity
+                        )
                         fill_rgba = (
                             _parse_color_to_rgba(
-                                fill.get("color"), opacity=fill.get("opacity")
+                                fill.get("color"),
+                                opacity=eff_op if eff_op < 1.0 else None,
                             )
                             if fill
                             else None
                         )
-                        draw = ImageDraw.Draw(base)
+                        draw = ImageDraw.Draw(base, "RGBA")
                         if rad > 0:
                             draw.rounded_rectangle(
                                 [x1, y1, x2, y2],

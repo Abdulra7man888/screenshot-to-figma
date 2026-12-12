@@ -15,6 +15,18 @@ from layout_solver.models import (
 from layout_solver.vlm_grouper import HeuristicSemanticGrouper
 
 
+def _is_rtl_arabic_text(text: str) -> bool:
+    """
+    Return True when at least 40% of alphabetic characters in `text` fall
+    within the Arabic Unicode block (U+0600..U+06FF).
+    """
+    alpha_chars = [ch for ch in text if ch.isalpha()]
+    if not alpha_chars:
+        return False
+    arabic_count = sum(1 for ch in alpha_chars if "\u0600" <= ch <= "\u06FF")
+    return (arabic_count / float(len(alpha_chars))) >= 0.40
+
+
 class CompilationResult(BaseModel):
     document: dict[str, Any]
     auto_layout_coverage: float = Field(ge=0.0, le=100.0)
@@ -460,6 +472,8 @@ class IRCompiler:
                     "textAutoResize": text_auto_resize,
                     "color": color,
                 }
+                if _is_rtl_arabic_text(characters):
+                    text_dict["textAlignHorizontal"] = "RIGHT"
                 if el and el.styled_runs:
                     text_dict["styledRanges"] = [
                         {

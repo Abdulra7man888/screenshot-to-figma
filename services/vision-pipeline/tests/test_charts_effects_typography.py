@@ -170,3 +170,56 @@ def test_mixed_color_text_styled_runs_and_monospace_detection() -> None:
         )
         is None
     )
+
+
+def test_monospace_detection_for_source_code_and_terminal_lines() -> None:
+    # Evenly spaced monospace glyph strip representing code / CLI text
+    code_img = Image.new("RGB", (220, 20), "#0D1117")
+    cdraw = ImageDraw.Draw(code_img)
+    for idx in range(16):
+        gx = 6 + idx * 12
+        cdraw.rectangle([gx, 4, gx + 7, 16], fill="#E6EDF3")
+    code_arr = np.asarray(code_img, dtype=np.uint8)
+    dark_bg = np.array([13.0, 17.0, 23.0], dtype=np.float32)
+
+    for sample in (
+        "const payload = jwt.verify(token);",
+        "return sessionData;",
+        "function verifySession() {",
+        "// Session verification middleware",
+        "$ npm run build",
+        "> tsc --build",
+        "if (!user) {",
+    ):
+        assert detect_monospace_font(code_arr, dark_bg, sample) == "JetBrains Mono"
+
+    # Uneven proportional pitch (cv > 0.18) must return None even for code text
+    prop_img = Image.new("RGB", (220, 20), "#0D1117")
+    pdraw = ImageDraw.Draw(prop_img)
+    x = 6
+    for w, gap in [(2, 2), (2, 2), (2, 2), (16, 3), (16, 3), (2, 2), (2, 2), (16, 3)]:
+        pdraw.rectangle([x, 4, x + w, 16], fill="#E6EDF3")
+        x += w + gap
+    assert (
+        detect_monospace_font(
+            np.asarray(prop_img, dtype=np.uint8),
+            dark_bg,
+            "const x = foo();",
+        )
+        is None
+    )
+
+
+def test_linear_gradient_rejects_low_delta_and_flat_calendar_cards() -> None:
+    # 1. Very faint gradient with total_delta ~28 RGB (< 38.0) must return None
+    h, w = 100, 160
+    xs = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :, None]
+    c1 = np.array([[[230.0, 235.0, 245.0]]], dtype=np.float32)
+    c2 = np.array([[[246.0, 250.0, 255.0]]], dtype=np.float32)  # delta ≈ 24.1 RGB
+    faint = np.broadcast_to(c1 * (1.0 - xs) + c2 * xs, (h, w, 3)).astype(np.uint8)
+    assert sample_linear_gradient(faint) is None
+
+    # 2. Flat pastel calendar event card with a solid top header stripe (non-monotonic / step-wise)
+    cal_card = np.full((120, 102, 3), (239, 246, 255), dtype=np.uint8)
+    cal_card[:28, :] = (191, 219, 254)  # step header
+    assert sample_linear_gradient(cal_card) is None

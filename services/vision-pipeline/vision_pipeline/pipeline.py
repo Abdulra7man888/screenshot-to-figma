@@ -17,6 +17,7 @@ from vision_pipeline.detector import (
     ElementDetector,
     OmniParserDetector,
     OpenCVContourDetector,
+    _divider_overlaps_ocr_band,
     _estimate_dpi_scale,
     _is_circular_avatar,
 )
@@ -389,11 +390,15 @@ class VisionPipeline:
         canvas_bg = sample_canvas_background(image)
         canvas_bg_rgb = _hex_to_rgb(canvas_bg)
 
-        detected = self.detector.detect(image)
         raw_ocr_regions = self.ocr_engine.extract_text(image)
+        if isinstance(self.detector, OpenCVContourDetector):
+            detected = self.detector.detect(image, ocr_regions=raw_ocr_regions)
+        else:
+            detected = self.detector.detect(image)
         ocr_regions = _filter_icon_misread_ocr(
             raw_ocr_regions, detected, img_height=height
         )
+        ocr_boxes = [reg.bounds for reg in ocr_regions]
 
         expanded_ocr = [
             _expand_box(
@@ -421,6 +426,18 @@ class VisionPipeline:
                     or (el.bounds.width <= 3.0 and el.bounds.height >= 60.0)
                 )
             )
+            if (
+                is_divider
+                and el.bounds.height <= 3.0
+                and _divider_overlaps_ocr_band(
+                    el.bounds.x,
+                    el.bounds.y,
+                    el.bounds.width,
+                    el.bounds.height,
+                    ocr_boxes,
+                )
+            ):
+                continue
             if el.kind == "ICON":
                 # Never drop verified parametric timeline connectors (conn-*)
                 if el.id.startswith("conn-"):
@@ -499,9 +516,71 @@ class VisionPipeline:
             else:
                 reconciled_detected.append(el)
 
+        # Merge adjacent/overlapping non-parametric CHART fragments (e.g. a
+        # line/area chart sliced by horizontal gridlines or a centered tooltip)
+        # into a single unified CHART plot region before pruning inner fragments.
+        non_param_charts = [
+            el
+            for el in reconciled_detected
+            if el.kind == "CHART"
+            and not (el.id.startswith("donut-") or el.id.startswith("candle-"))
+        ]
+        if len(non_param_charts) >= 2:
+            merge_pad = max(24.0, 28.0 * dpi_scale)
+            visited_c = [False] * len(non_param_charts)
+            merged_chart_elems: list[DetectedElement] = []
+            for ci in range(len(non_param_charts)):
+                if visited_c[ci]:
+                    continue
+                visited_c[ci] = True
+                cluster = [non_param_charts[ci]]
+                changed = True
+                while changed:
+                    changed = False
+                    ux1 = min(c.bounds.x for c in cluster)
+                    uy1 = min(c.bounds.y for c in cluster)
+                    ux2 = max(c.bounds.x2 for c in cluster)
+                    uy2 = max(c.bounds.y2 for c in cluster)
+                    for cj, cand in enumerate(non_param_charts):
+                        if visited_c[cj]:
+                            continue
+                        if (
+                            cand.bounds.x <= ux2 + merge_pad
+                            and cand.bounds.x2 >= ux1 - merge_pad
+                            and cand.bounds.y <= uy2 + merge_pad
+                            and cand.bounds.y2 >= uy1 - merge_pad
+                        ):
+                            visited_c[cj] = True
+                            cluster.append(cand)
+                            changed = True
+                if len(cluster) == 1:
+                    merged_chart_elems.append(cluster[0])
+                else:
+                    nx1 = min(c.bounds.x for c in cluster)
+                    ny1 = min(c.bounds.y for c in cluster)
+                    nx2 = max(c.bounds.x2 for c in cluster)
+                    ny2 = max(c.bounds.y2 for c in cluster)
+                    best = max(cluster, key=lambda c: c.bounds.area)
+                    merged_chart_elems.append(
+                        best.model_copy(
+                            update={
+                                "bounds": BoundingBox(
+                                    x=round(nx1, 2),
+                                    y=round(ny1, 2),
+                                    width=round(max(1.0, nx2 - nx1), 2),
+                                    height=round(max(1.0, ny2 - ny1), 2),
+                                )
+                            }
+                        )
+                    )
+            non_param_ids = {el.id for el in non_param_charts}
+            reconciled_detected = [
+                el for el in reconciled_detected if el.id not in non_param_ids
+            ] + merged_chart_elems
+
         # Drop stray non-text curve/area/candle/donut fragments sitting inside a
-        # verified CHART, while preserving real chart tooltips that tightly wrap
-        # an OCR label (e.g. "Nov: $118,200 (+12.4%)" or "$148,920").
+        # verified CHART, while preserving real chart tooltips that wrap OCR
+        # labels (e.g. "Nov 16, 2026 / Revenue: $118,240" or "$148,920").
         chart_boxes = [el.bounds for el in reconciled_detected if el.kind == "CHART"]
         parametric_chart_boxes = [
             el.bounds
@@ -515,12 +594,20 @@ class VisionPipeline:
                 is_self_parametric = el.kind == "CHART" and (
                     el.id.startswith("donut-") or el.id.startswith("candle-")
                 )
-                encloses_tooltip_ocr = any(
-                    containment_ratio(reg.bounds, el.bounds) >= 0.72
-                    and el.bounds.height >= reg.bounds.height * 1.15
-                    and el.bounds.height <= reg.bounds.height * 2.5
-                    and el.bounds.width <= reg.bounds.width * 2.2
-                    for reg in ocr_regions
+                ocr_inside_el = _count_ocr_centers_inside(el.bounds, ocr_regions)
+                encloses_tooltip_ocr = (
+                    (
+                        1 <= ocr_inside_el <= 4
+                        and el.bounds.width <= width * 0.35
+                        and el.bounds.height <= height * 0.25
+                    )
+                    or any(
+                        containment_ratio(reg.bounds, el.bounds) >= 0.72
+                        and el.bounds.height >= reg.bounds.height * 1.15
+                        and el.bounds.height <= reg.bounds.height * 2.5
+                        and el.bounds.width <= reg.bounds.width * 2.2
+                        for reg in ocr_regions
+                    )
                 )
                 # Suppress shredded IMAGE/ICON/fake-CHART/sub-CONTAINER pieces inside
                 # verified parametric donut or candlestick charts (OCR text stays intact!).
@@ -528,7 +615,7 @@ class VisionPipeline:
                     not is_self_parametric
                     and not encloses_tooltip_ocr
                     and parametric_chart_boxes
-                    and el.kind in ("CONTAINER", "BUTTON", "IMAGE", "ICON", "CHART")
+                    and el.kind in ("CONTAINER", "BUTTON", "INPUT", "IMAGE", "ICON", "CHART")
                     and any(
                         containment_ratio(el.bounds, pcb) >= 0.55
                         and el.bounds.area < pcb.area * 0.92
@@ -537,11 +624,11 @@ class VisionPipeline:
                 ):
                     continue
                 if (
-                    el.kind in ("CONTAINER", "BUTTON", "ICON", "IMAGE")
+                    el.kind in ("CONTAINER", "BUTTON", "INPUT", "ICON", "IMAGE")
                     and not encloses_tooltip_ocr
                     and any(
-                        containment_ratio(el.bounds, cb) >= 0.80
-                        and el.bounds.area < cb.area * 0.35
+                        containment_ratio(el.bounds, cb) >= 0.65
+                        and el.bounds.area < cb.area * 0.65
                         for cb in chart_boxes
                     )
                 ):
@@ -957,8 +1044,8 @@ class VisionPipeline:
                         patch = _crop_patch(arr, expanded_bounds)
                     else:
                         expanded_bounds = el.bounds
-                    # Mask any OCR text boxes intersecting this chart patch so text
-                    # labels are not traced into the chart stroke.
+                    # Mask any OCR text boxes and floating tooltip cards intersecting
+                    # this chart patch so labels/tooltips are not traced into the curve.
                     local_ocr_masks = []
                     bx1 = int(round(expanded_bounds.x))
                     by1 = int(round(expanded_bounds.y))
@@ -976,6 +1063,23 @@ class VisionPipeline:
                                     int(round(reg.bounds.y)) - by1 - pad_m,
                                     int(round(reg.bounds.x2)) - bx1 + pad_m,
                                     int(round(reg.bounds.y2)) - by1 + pad_m,
+                                )
+                            )
+                    for other in merged:
+                        if (
+                            other is not el
+                            and other.kind in ("CONTAINER", "BUTTON")
+                            and other.bounds.area < expanded_bounds.area * 0.45
+                            and containment_ratio(other.bounds, expanded_bounds) >= 0.50
+                            and _count_ocr_centers_inside(other.bounds, ocr_regions) >= 1
+                        ):
+                            pad_t = 2
+                            local_ocr_masks.append(
+                                (
+                                    int(round(other.bounds.x)) - bx1 - pad_t,
+                                    int(round(other.bounds.y)) - by1 - pad_t,
+                                    int(round(other.bounds.x2)) - bx1 + pad_t,
+                                    int(round(other.bounds.y2)) - by1 + pad_t,
                                 )
                             )
                     chart_svg = vectorize_chart(

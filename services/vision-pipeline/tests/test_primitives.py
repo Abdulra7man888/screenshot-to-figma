@@ -10,6 +10,7 @@ from vision_pipeline.detector import (
     _extract_divider_lines,
     _extract_filled_primitives,
 )
+from vision_pipeline.models import BoundingBox
 from vision_pipeline.ocr import NoOpOCR
 from vision_pipeline.pipeline import VisionPipeline
 
@@ -133,3 +134,34 @@ def test_detects_bordered_input_field_distinct_from_solid_button() -> None:
         140.0 <= el.bounds.width <= 180.0 and 30.0 <= el.bounds.height <= 46.0
         for el in buttons
     )
+
+
+def test_divider_filtering_rejects_low_contrast_short_and_ocr_overlapping_lines() -> None:
+    # 1000px wide dark editor canvas (min_horiz_w = max(60, 150) = 150px)
+    img = Image.new("RGB", (1000, 320), "#10141C")
+    draw = ImageDraw.Draw(img)
+
+    # 1. Low-contrast horizontal stripe (delta = 9 RGB < 12) -> must be rejected
+    draw.line([(40, 40), (900, 40)], fill="#191D25", width=1)
+    # 2. Short non-flush horizontal bar (width = 90 < 150) -> must be rejected
+    draw.line([(200, 90), (290, 90)], fill="#334155", width=1)
+    # 3. Wide horizontal line overlapping an OCR text baseline (y=140 inside y=132..148) -> rejected
+    draw.line([(60, 140), (500, 140)], fill="#334155", width=1)
+    # 4. Valid wide divider (width = 800 >= 150, delta > 12, clear of OCR) -> kept
+    draw.line([(60, 220), (860, 220)], fill="#334155", width=1)
+    # 5. Short divider (width = 100 < 150) flush with an enclosing container's left/right -> kept
+    draw.line([(40, 270), (140, 270)], fill="#334155", width=1)
+
+    arr = np.asarray(img, dtype=np.uint8)
+    ocr_boxes = [BoundingBox(x=50.0, y=132.0, width=420.0, height=16.0)]
+    container_boxes = [BoundingBox(x=40.0, y=240.0, width=100.0, height=60.0)]
+
+    dividers = _extract_divider_lines(
+        arr, container_boxes=container_boxes, ocr_boxes=ocr_boxes
+    )
+    ys = [int(round(d.bounds.y)) for d in dividers]
+    assert not any(abs(y - 40) <= 2 for y in ys)
+    assert not any(abs(y - 90) <= 2 for y in ys)
+    assert not any(abs(y - 140) <= 2 for y in ys)
+    assert any(abs(y - 220) <= 2 for y in ys)
+    assert any(abs(y - 270) <= 2 for y in ys)

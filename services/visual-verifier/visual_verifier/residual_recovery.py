@@ -164,9 +164,9 @@ def _recover_missing_text_pills(
         if float(np.median(np.linalg.norm(orig_ring - orig_med, axis=1))) > 18.0:
             continue
         diff_ring = np.linalg.norm(orig_ring - rend_ring, axis=1)
-        if float(np.mean(diff_ring >= 11.0)) < 0.65:
+        if float(np.mean(diff_ring >= 22.0)) < 0.65:
             continue
-        if float(np.linalg.norm(orig_med - rend_med)) < 11.0:
+        if float(np.linalg.norm(orig_med - rend_med)) < 22.0:
             continue
 
         # Flood-fill outward from the text perimeter within a bounded pill window
@@ -199,11 +199,37 @@ def _recover_missing_text_pills(
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         area = int(stats[lbl, cv2.CC_STAT_AREA])
 
-        # Verify bounded compact pill (must not have leaked into the whole card!)
+        # Verify bounded compact pill (must not have leaked into the whole card,
+        # flush with canvas edges, or span >= 40% of the canvas width!)
         if bw > tw + max_px * 1.85 or bh > th * 2.65 or bw < tw + 4 or bh < th + 4:
+            continue
+        if bx <= 1 or (bx + bw) >= img_w - 1 or bw >= img_w * 0.40:
             continue
         if area < int(bw * bh * 0.68):
             continue
+
+        # Horizontal continuity check: sample 8px left and 8px right of the
+        # flood-filled bounds; if orig_arr still matches orig_med (<= 14.0 RGB),
+        # reject as a full row/diff/tab strip rather than a bounded pill.
+        probe_w = max(4, int(round(8 * dpi_scale)))
+        my1 = by + max(1, bh // 4)
+        my2 = max(my1 + 1, by + bh - max(1, bh // 4))
+        left_x1 = max(0, bx - probe_w)
+        right_x2 = min(img_w, bx + bw + probe_w)
+        if bx - left_x1 >= 2:
+            left_strip = orig_arr[my1:my2, left_x1:bx].reshape(-1, 3)
+            if (
+                left_strip.size > 0
+                and float(np.linalg.norm(np.median(left_strip, axis=0) - orig_med)) <= 14.0
+            ):
+                continue
+        if right_x2 - (bx + bw) >= 2:
+            right_strip = orig_arr[my1:my2, bx + bw : right_x2].reshape(-1, 3)
+            if (
+                right_strip.size > 0
+                and float(np.linalg.norm(np.median(right_strip, axis=0) - orig_med)) <= 14.0
+            ):
+                continue
 
         # Check 1-2px outer rim for a crisp contrasting pill border (e.g. green border on 98,410.50)
         stroke_hex: Optional[str] = None
@@ -235,13 +261,29 @@ def _recover_missing_text_pills(
             fill_hex=_rgb_to_hex(orig_med),
             corner_radius=round(min(bw, bh) / 2.0, 2),
             stroke_hex=stroke_hex,
-            parent_layout_mode=str(parent.get("layoutMode", "NONE")),
+            parent_layout_mode="NONE",
         )
+        if node.get("layoutPositioning") == "ABSOLUTE":
+            pill_frame["layoutPositioning"] = "ABSOLUTE"
+        pill_frame["layoutMode"] = "HORIZONTAL"
+        pill_frame["primaryAxisAlignItems"] = "CENTER"
+        pill_frame["counterAxisAlignItems"] = "CENTER"
+        pad_x = max(0.0, round((float(bw) - tw) / 2.0, 2))
+        pad_y = max(0.0, round((float(bh) - th) / 2.0, 2))
+        pill_frame["padding"] = {
+            "top": pad_y,
+            "right": pad_x,
+            "bottom": pad_y,
+            "left": pad_x,
+        }
+        node.pop("layoutPositioning", None)
+        pill_frame["children"] = [node]
+
         children = parent.get("children")
         if isinstance(children, list):
             try:
                 pos = children.index(node)
-                children.insert(pos, pill_frame)
+                children[pos] = pill_frame
             except ValueError:
                 children.insert(0, pill_frame)
             recovered_ids.append(pill_id)
@@ -515,6 +557,164 @@ def _recover_missing_dots(
             break
 
 
+def _recover_desktop_modal_scrim(
+    orig_arr: np.ndarray,
+    rend_arr: np.ndarray,
+    root: dict[str, Any],
+    dpi_scale: float,
+    recovered_ids: list[str],
+) -> None:
+    """
+    On landscape screens (`img_w >= img_h`), detect a uniform dimmed perimeter
+    band (luminance 60-190, low variance) framing a centered high-contrast
+    modal card (width 30%-70% of canvas), and emit a full-canvas semi-transparent
+    scrim FRAME (`#0F172A`, `opacity: 0.5`) beneath the modal card.
+    """
+    img_h, img_w = orig_arr.shape[:2]
+    if img_w < img_h or img_w < 200 or img_h < 150:
+        return
+
+    children = root.get("children")
+    if not isinstance(children, list):
+        return
+
+    # Skip if a full-canvas semi-transparent scrim already exists
+    for ch in children:
+        if not isinstance(ch, dict) or ch.get("type") != "FRAME":
+            continue
+        cx1, cy1, cx2, cy2 = _node_box(ch)
+        if (
+            str(ch.get("id", "")).startswith("res-scrim-")
+            or (
+                (cx2 - cx1) >= img_w * 0.95
+                and (cy2 - cy1) >= img_h * 0.95
+                and float(ch.get("opacity", 1.0)) < 0.90
+            )
+        ):
+            return
+
+    # Sample the outer perimeter band (top/bottom/left/right 8% strips)
+    band_y = max(8, int(round(img_h * 0.08)))
+    band_x = max(8, int(round(img_w * 0.08)))
+    perim_px = np.concatenate(
+        [
+            orig_arr[:band_y, :, :].reshape(-1, 3),
+            orig_arr[img_h - band_y :, :, :].reshape(-1, 3),
+            orig_arr[band_y : img_h - band_y, :band_x, :].reshape(-1, 3),
+            orig_arr[band_y : img_h - band_y, img_w - band_x :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    if perim_px.shape[0] < 100:
+        return
+
+    perim_med = np.median(perim_px, axis=0)
+    perim_lum = float(
+        0.2126 * perim_med[0] + 0.7152 * perim_med[1] + 0.0722 * perim_med[2]
+    )
+    if not (60.0 <= perim_lum <= 190.0):
+        return
+
+    perim_dists = np.linalg.norm(perim_px - perim_med, axis=1)
+    if float(np.median(perim_dists)) > 18.0 or float(np.mean(perim_dists <= 22.0)) < 0.55:
+        return
+
+    # Detect a centered high-contrast modal card (width 30%-70% of canvas)
+    orig_lum = (
+        0.2126 * orig_arr[:, :, 0]
+        + 0.7152 * orig_arr[:, :, 1]
+        + 0.0722 * orig_arr[:, :, 2]
+    )
+    hc_mask = (
+        (np.linalg.norm(orig_arr - perim_med, axis=2) >= 35.0)
+        & (np.abs(orig_lum - perim_lum) >= 35.0)
+    ).astype(np.uint8) * 255
+    # Bridge thin internal dividers (e.g. split 2-column checkout modal)
+    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5))
+    hc_closed = cv2.morphologyEx(hc_mask, cv2.MORPH_CLOSE, close_k)
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(hc_closed)
+
+    modal_box: Optional[tuple[float, float, float, float]] = None
+    best_area = 0
+    for lbl in range(1, n_lbl):
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if not (img_w * 0.30 <= bw <= img_w * 0.70):
+            continue
+        if bh < img_h * 0.25 or bh > img_h * 0.92:
+            continue
+        if bx < img_w * 0.08 or (bx + bw) > img_w * 0.92:
+            continue
+        cx = bx + bw / 2.0
+        if abs(cx - img_w / 2.0) > img_w * 0.15:
+            continue
+        if area < int(bw * bh * 0.50):
+            continue
+        card_lum = float(np.median(orig_lum[by : by + bh, bx : bx + bw]))
+        if abs(card_lum - perim_lum) < 35.0:
+            continue
+        if area > best_area:
+            best_area = area
+            modal_box = (float(bx), float(by), float(bx + bw), float(by + bh))
+
+    if modal_box is None:
+        return
+
+    scrim_id = "res-scrim-0"
+    scrim_frame = _make_frame_node(
+        node_id=scrim_id,
+        name="Modal Scrim",
+        x=0.0,
+        y=0.0,
+        w=float(img_w),
+        h=float(img_h),
+        fill_hex="#0F172A",
+        corner_radius=0.0,
+        parent_layout_mode=str(root.get("layoutMode", "NONE")),
+    )
+    scrim_frame["opacity"] = 0.5
+
+    # Place scrim directly beneath the modal card (or its enclosing root child)
+    mx1, my1, mx2, my2 = modal_box
+    mcx, mcy = 0.5 * (mx1 + mx2), 0.5 * (my1 + my2)
+    insert_idx: Optional[int] = None
+    for idx, ch in enumerate(children):
+        if not isinstance(ch, dict) or ch.get("type") != "FRAME":
+            continue
+        cx1, cy1, cx2, cy2 = _node_box(ch)
+        if cx1 <= mcx <= cx2 and cy1 <= mcy <= cy2:
+            insert_idx = idx
+            break
+    if insert_idx is None:
+        insert_idx = 0
+
+    # If the root canvas fill was sampled from the already-dimmed perimeter,
+    # un-dim it so the emitted 0.5-opacity #0F172A scrim does not double-darken
+    # the underlying page surface.
+    root_fills = root.get("fills") or []
+    if (
+        root_fills
+        and isinstance(root_fills[0], dict)
+        and root_fills[0].get("type") == "SOLID"
+    ):
+        raw_c = str(root_fills[0].get("color", "")).lstrip("#")
+        if len(raw_c) == 6:
+            root_rgb = np.array(
+                [int(raw_c[0:2], 16), int(raw_c[2:4], 16), int(raw_c[4:6], 16)],
+                dtype=np.float32,
+            )
+            if float(np.linalg.norm(root_rgb - perim_med)) <= 20.0:
+                scrim_rgb = np.array([15.0, 23.0, 42.0], dtype=np.float32)
+                undimmed = np.clip(2.0 * perim_med - scrim_rgb, 0.0, 255.0)
+                root_fills[0]["color"] = _rgb_to_hex(undimmed)
+
+    children.insert(insert_idx, scrim_frame)
+    recovered_ids.append(scrim_id)
+
+
 def _recover_missing_modal_sheet(
     orig_arr: np.ndarray,
     rend_arr: np.ndarray,
@@ -523,11 +723,14 @@ def _recover_missing_modal_sheet(
     recovered_ids: list[str],
 ) -> None:
     """
-    Detect a missing full-width rounded bottom-sheet modal container (e.g.
-    Swap's '#131722' bottom sheet sitting over a dimmed '#0B0E14' canvas) by
-    checking for a large uniform-fill residual band anchored to the lower half.
+    Detect a missing full-width rounded bottom-sheet modal container on portrait
+    screens (e.g. Swap's '#131722' bottom sheet sitting over a dimmed '#0B0E14'
+    canvas), or delegate to `_recover_desktop_modal_scrim` on landscape screens.
     """
     img_h, img_w = orig_arr.shape[:2]
+    if img_w >= img_h:
+        _recover_desktop_modal_scrim(orig_arr, rend_arr, root, dpi_scale, recovered_ids)
+        return
     if img_h < img_w * 1.2:
         return
 
@@ -544,7 +747,7 @@ def _recover_missing_modal_sheet(
                 max(0, int(round(x1))) : min(img_w, int(round(x2))),
             ] = True
 
-    sheet_mask = (delta >= 7.5) & (delta <= 45.0) & ~covered
+    sheet_mask = (delta >= 7.5) & (delta <= 90.0) & ~covered
     # Scan rows from top (y >= 12% of height) for the start of a full-width modal surface
     y_start_min = int(img_h * 0.12)
     y_start_max = int(img_h * 0.45)

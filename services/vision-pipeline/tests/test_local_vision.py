@@ -11,6 +11,7 @@ from vision_pipeline.detector import (
     OpenCVContourDetector,
     _classify_box,
     _is_chart_region,
+    _mark_grid_cells,
 )
 from vision_pipeline.models import BoundingBox, OCRRegion
 from vision_pipeline.ocr import (
@@ -233,3 +234,120 @@ def test_text_heavy_card_with_six_or_more_ocr_regions_is_demoted_to_container() 
     ]
     assert len(card_boxes) >= 1
     assert all(el.kind == "CONTAINER" for el in card_boxes)
+
+
+def test_chart_rejects_disconnected_nav_icons_and_chrome_bands() -> None:
+    # 1. Bottom nav bar with 5 disconnected icon islands (each < 25% of width)
+    nav_img = Image.new("RGB", (400, 72), "#0F172A")
+    ndraw = ImageDraw.Draw(nav_img)
+    for cx in (40, 120, 200, 280, 360):
+        ndraw.rounded_rectangle([cx - 12, 14, cx + 12, 42], radius=4, fill="#6366F1")
+        ndraw.rectangle([cx - 18, 50, cx + 18, 60], fill="#94A3B8")
+    nav_arr = np.asarray(nav_img, dtype=np.uint8)
+    assert _is_chart_region(nav_arr) is False
+
+    # 2. Even a real line chart patch positioned inside portrait bottom nav
+    #    (y >= 0.85 * img_h) or top header (y <= 0.10 * img_h) is rejected as CHART
+    chart_patch = _make_line_chart_patch(
+        bg_hex="#0F172A",
+        line_hex="#10B981",
+        fill_hex="#103A35",
+        border_hex="#1E293B",
+        width=320,
+        height=100,
+    )
+    assert _is_chart_region(chart_patch) is True
+    assert (
+        _classify_box(
+            320.0,
+            100.0,
+            780.0 * 1688.0,
+            chart_patch,
+            x=40.0,
+            y=1500.0,
+            img_w=780,
+            img_h=1688,
+        )
+        != "CHART"
+    )
+    assert (
+        _classify_box(
+            320.0,
+            100.0,
+            1440.0 * 900.0,
+            chart_patch,
+            x=850.0,
+            y=80.0,
+            img_w=1440,
+            img_h=900,
+        )
+        != "CHART"
+    )
+
+
+def test_grid_tessellation_cells_forced_to_container_and_button_requires_contrast_or_child() -> None:
+    # 3 rows x 4 cols of 100x50 calendar cells sharing edges (gap=0..1px)
+    grid_boxes: list[tuple[int, int, int, int]] = []
+    for r in range(3):
+        for c in range(4):
+            grid_boxes.append((80 + c * 101, 120 + r * 51, 100, 50))
+    # Plus an unrelated standalone CTA button elsewhere
+    grid_boxes.append((540, 20, 140, 38))
+
+    marked = _mark_grid_cells(grid_boxes)
+    assert marked == set(range(12))
+    assert 12 not in marked
+
+    # Button contrast/child guard in _classify_box
+    flat_patch = np.full((38, 120, 3), (255, 255, 255), dtype=np.uint8)
+    assert (
+        _classify_box(
+            120.0,
+            38.0,
+            1440.0 * 900.0,
+            flat_patch,
+            has_contrasting_fill=False,
+            has_ocr_or_icon_child=False,
+        )
+        == "CONTAINER"
+    )
+    assert (
+        _classify_box(
+            120.0,
+            38.0,
+            1440.0 * 900.0,
+            flat_patch,
+            has_contrasting_fill=True,
+            has_ocr_or_icon_child=False,
+        )
+        == "BUTTON"
+    )
+    assert (
+        _classify_box(
+            120.0,
+            38.0,
+            1440.0 * 900.0,
+            flat_patch,
+            has_contrasting_fill=False,
+            has_ocr_or_icon_child=True,
+        )
+        == "BUTTON"
+    )
+
+    # End-to-end OpenCVContourDetector on a synthetic empty weekly calendar grid
+    cal_img = Image.new("RGB", (600, 360), "#FFFFFF")
+    cdraw = ImageDraw.Draw(cal_img)
+    for r in range(3):
+        for c in range(4):
+            x1 = 60 + c * 102
+            y1 = 80 + r * 52
+            cdraw.rectangle([x1, y1, x1 + 101, y1 + 51], fill="#FFFFFF", outline="#CBD5E1", width=1)
+    detected = OpenCVContourDetector().detect(cal_img)
+    grid_dets = [
+        el
+        for el in detected
+        if 85.0 <= el.bounds.width <= 115.0 and 40.0 <= el.bounds.height <= 62.0
+    ]
+    assert len(grid_dets) >= 4
+    assert all(el.kind == "CONTAINER" for el in grid_dets)
+    assert not any(el.kind in ("BUTTON", "INPUT") for el in detected)

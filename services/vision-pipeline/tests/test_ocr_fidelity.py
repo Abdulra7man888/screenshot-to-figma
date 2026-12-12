@@ -17,9 +17,15 @@ from vision_pipeline.color_sampler import (
 )
 from vision_pipeline.models import BoundingBox, OCRRegion
 from vision_pipeline.ocr import (
+    MockOCREngine,
+    PaddleOCRAdapter,
     RapidOCREngine,
+    WindowsOcrAdapter,
     _deduplicate_ocr_regions,
     _normalize_ocr_spacing,
+    _restore_pixel_word_spaces,
+    _stitch_overlapping_text,
+    create_default_ocr_engine,
 )
 
 
@@ -267,3 +273,181 @@ def test_normalize_ocr_spacing_strips_leading_magnifier_q_before_search() -> Non
         _normalize_ocr_spacing("QSearch metrics, projects...")
         == "Search metrics, projects..."
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Full-width CJK punctuation normalized on Latin/code lines
+        ("if(!payload.userId）{", "if(!payload.userId){"),
+        ("“EX”，300);", '"EX",300);'),
+        ("where:{id:payload.userId}，", "where:{id:payload.userId},"),
+        ("const payload=jwt.verify（token，JWT_SECRET）;", "const payload=jwt.verify(token, JWT_SECRET);"),
+        # CamelCase brands & code identifiers preserved without splitting
+        ("SaaSify", "SaaSify"),
+        ("CalFlow", "CalFlow"),
+        ("TypeScript", "TypeScript"),
+        ("SessionPayload", "SessionPayload"),
+        ("AuthError", "AuthError"),
+        ("return sessionData;", "return sessionData;"),
+        ("expiresAt", "expiresAt"),
+        ("clockTolerance", "clockTolerance"),
+        # Pure CJK string untouched
+        ("中文（测试）", "中文（测试）"),
+    ],
+)
+def test_normalize_ocr_spacing_cjk_punctuation_and_camelcase_preservation(
+    raw: str,
+    expected: str,
+) -> None:
+    assert _normalize_ocr_spacing(raw) == expected
+
+
+def test_restore_pixel_word_spaces_gates_camelcase_on_verified_pixel_gaps() -> None:
+    # 1. Tightly kerned brand "SaaSify" (no wide blank gap) must NOT be split
+    brand_img = Image.new("RGB", (140, 28), "#FFFFFF")
+    bdraw = ImageDraw.Draw(brand_img)
+    for i in range(7):
+        x = 10 + i * 11
+        bdraw.rectangle([x, 6, x + 8, 22], fill="#0F172A")
+    brand_reg = OCRRegion(
+        text="SaaSify",
+        bounds=BoundingBox(x=10, y=6, width=76, height=16),
+        confidence=0.96,
+    )
+    out_brand = _restore_pixel_word_spaces(brand_img, brand_reg, client=None)
+    assert out_brand.text == "SaaSify"
+
+    # 2. Glued "ActiveUsers" WITH a verified wide blank column gap between
+    #    "Active" (6 chars) and "Users" (5 chars) MUST split at the aligned boundary
+    split_img = Image.new("RGB", (180, 28), "#FFFFFF")
+    sdraw = ImageDraw.Draw(split_img)
+    # 6 tight glyphs for "Active" (gap=2px)
+    for i in range(6):
+        x = 10 + i * 10
+        sdraw.rectangle([x, 6, x + 7, 22], fill="#0F172A")
+    # Wide 12px word space gap between x=68 and x=80, then 5 tight glyphs for "Users"
+    for i in range(5):
+        x = 80 + i * 10
+        sdraw.rectangle([x, 6, x + 7, 22], fill="#0F172A")
+    split_reg = OCRRegion(
+        text="ActiveUsers",
+        bounds=BoundingBox(x=10, y=6, width=118, height=16),
+        confidence=0.92,
+    )
+    out_split = _restore_pixel_word_spaces(split_img, split_reg, client=None)
+    assert out_split.text == "Active Users"
+
+
+def test_arabic_ocr_routing_env_var_and_low_confidence_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # High-contrast image simulating an Arabic UI header
+    img = Image.new("RGB", (300, 80), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([80, 20, 220, 56], fill="#0F172A")
+
+    # RapidOCR returns gibberish with confidence < 0.55 on the Arabic crop
+    def gibberish_client(_arr: np.ndarray):
+        return (
+            [
+                [
+                    [[80.0, 20.0], [220.0, 20.0], [220.0, 56.0], [80.0, 56.0]],
+                    "Ulcullel",
+                    0.38,
+                ],
+                [
+                    [[10.0, 10.0], [60.0, 10.0], [60.0, 28.0], [10.0, 28.0]],
+                    "9:41",
+                    0.98,
+                ],
+            ],
+            [0.01],
+        )
+
+    mock_arabic = MockOCREngine(
+        regions=[
+            OCRRegion(
+                text="الإعدادات",
+                bounds=BoundingBox(x=0, y=0, width=140, height=36),
+                confidence=0.94,
+            )
+        ]
+    )
+
+    engine = RapidOCREngine(
+        client=gibberish_client,
+        lang="auto",
+        arabic_engine=mock_arabic,
+    )
+    regions = engine.extract_text(img)
+    texts = {r.text for r in regions}
+    assert "الإعدادات" in texts
+    assert "9:41" in texts
+    assert "Ulcullel" not in texts
+
+    # Explicit SNAPFIGMA_OCR_LANG=ar routes directly to Arabic engine
+    monkeypatch.setenv("SNAPFIGMA_ENABLE_LOCAL_OCR", "true")
+    monkeypatch.setenv("SNAPFIGMA_OCR_LANG", "ar")
+    monkeypatch.setattr(
+        "vision_pipeline.ocr.importlib.util.find_spec",
+        lambda name: object() if name == "paddleocr" else None,
+    )
+    default_eng = create_default_ocr_engine()
+    assert isinstance(default_eng, PaddleOCRAdapter)
+    assert default_eng.lang == "ar"
+
+
+def test_windows_ocr_adapter_orders_arabic_rtl_words_and_screen_auto_routes() -> None:
+    # Windows.Media.Ocr emits words left-to-right; Arabic lines must assemble RTL
+    rtl_words = [
+        {"t": "الحساب", "x": 155.0, "y": 70.0, "w": 60.0, "h": 19.0},
+        {"t": "إعدادات", "x": 220.0, "y": 70.0, "w": 58.0, "h": 19.0},
+    ]
+    assert WindowsOcrAdapter._assemble_line_text(rtl_words, "") == "إعدادات الحساب"
+
+    mixed_words = [
+        {"t": "API", "x": 346.0, "y": 303.0, "w": 26.0, "h": 17.0},
+        {"t": "مفتاح", "x": 376.0, "y": 303.0, "w": 37.0, "h": 17.0},
+    ]
+    assert WindowsOcrAdapter._assemble_line_text(mixed_words, "") == "مفتاح API"
+
+    # Screen-level Arabic auto-routing when RapidOCR outputs 0.60-0.75 gibberish
+    img = Image.new("RGB", (400, 300), "#FFFFFF")
+
+    def arabic_gibberish_client(_arr: np.ndarray):
+        return (
+            [
+                [[[150.0, 60.0], [280.0, 60.0], [280.0, 88.0], [150.0, 88.0]], "Ulcullel", 0.64],
+                [[[150.0, 220.0], [280.0, 220.0], [280.0, 248.0], [150.0, 248.0]], "wly zlill ji", 0.68],
+                [[[20.0, 15.0], [60.0, 15.0], [60.0, 35.0], [20.0, 35.0]], "9:41", 0.99],
+            ],
+            [0.01],
+        )
+
+    mock_ar = MockOCREngine(
+        regions=[
+            OCRRegion(text="إعدادات الحساب", bounds=BoundingBox(x=150, y=60, width=130, height=28), confidence=0.92),
+            OCRRegion(text="حذف المفتاح نهائياً", bounds=BoundingBox(x=150, y=220, width=130, height=28), confidence=0.92),
+        ]
+    )
+    eng = RapidOCREngine(client=arabic_gibberish_client, lang="auto", arabic_engine=mock_ar)
+    out = eng.extract_text(img)
+    texts = {r.text for r in out}
+    assert texts == {"إعدادات الحساب", "حذف المفتاح نهائياً", "9:41"}
+
+
+def test_stitch_overlapping_text_handles_spaceless_left_tile_and_q_icon_prefix() -> None:
+    stitched = _stitch_overlapping_text(
+        "Engineeredformaximumspeedandendu",
+        "speed and endurance, featuring a",
+    )
+    assert stitched == "Engineeredformaximum speed and endurance, featuring a"
+
+    stitched2 = _stitch_overlapping_text(
+        "responsive nitrogen-infused foam",
+        "ed foam midsole, breathable mesh",
+    )
+    assert stitched2 == "responsive nitrogen-infused foam midsole, breathable mesh"
+
+    assert _normalize_ocr_spacing("QCustomers") == "Customers"

@@ -234,8 +234,19 @@ def sample_linear_gradient(
     A_in = A[inliers]
     rgb_in = rgb_flat[inliers]
     coef, _, _, _ = np.linalg.lstsq(A_in, rgb_in, rcond=None)
-    res_in = np.linalg.norm(rgb_in - (A_in @ coef), axis=1)
+    pred_in = A_in @ coef
+    res_in = np.linalg.norm(rgb_in - pred_in, axis=1)
     if float(np.median(res_in)) > 7.5:
+        return None
+
+    # Plane-fit R² check on inlier pixels: reject noisy or step-wise flat cards
+    ss_res = float(np.sum((rgb_in - pred_in) ** 2))
+    rgb_in_mean = np.mean(rgb_in, axis=0, keepdims=True)
+    ss_tot = float(np.sum((rgb_in - rgb_in_mean) ** 2))
+    if ss_tot <= 1e-6:
+        return None
+    r_squared = 1.0 - (ss_res / ss_tot)
+    if r_squared < 0.85:
         return None
 
     # Reject flat solid cards where >= 60% of surface pixels sit within 6 RGB of
@@ -267,8 +278,37 @@ def sample_linear_gradient(
     c_end = np.clip(c0 + 0.5 * step_vec, 0.0, 255.0)
 
     total_delta = float(np.linalg.norm(c_end - c_start))
-    if total_delta < 26.0:
+    if total_delta < 38.0:
         return None
+
+    # Strict monotonicity on fitted stops along the gradient direction
+    grad_vec = c_end - c_start
+    if (
+        float(np.dot(c_mid - c_start, grad_vec)) <= 0.0
+        or float(np.dot(c_end - c_mid, grad_vec)) <= 0.0
+    ):
+        return None
+
+    # Empirical strict monotonicity across start/mid/end thirds along (dx, dy)
+    t_in = A_in[:, 0] * dx + A_in[:, 1] * dy
+    t_lo, t_hi = float(np.percentile(t_in, 33.3)), float(np.percentile(t_in, 66.7))
+    low_mask = t_in <= t_lo
+    mid_mask = (t_in > t_lo) & (t_in < t_hi)
+    high_mask = t_in >= t_hi
+    if (
+        int(np.count_nonzero(low_mask)) >= 3
+        and int(np.count_nonzero(mid_mask)) >= 3
+        and int(np.count_nonzero(high_mask)) >= 3
+    ):
+        emp_start = np.median(rgb_in[low_mask], axis=0)
+        emp_mid = np.median(rgb_in[mid_mask], axis=0)
+        emp_end = np.median(rgb_in[high_mask], axis=0)
+        emp_vec = emp_end - emp_start
+        if (
+            float(np.dot(emp_mid - emp_start, emp_vec)) <= 0.0
+            or float(np.dot(emp_end - emp_mid, emp_vec)) <= 0.0
+        ):
+            return None
 
     # Match Figma createLinearGradientTransform(angleDeg):
     # rad = (angleDeg - 90) * pi / 180 -> (cos(rad), sin(rad)) == (dx, dy)
@@ -855,29 +895,54 @@ def sample_text_styled_runs(
     return merged
 
 
+_CODE_CLI_TOKENS = (
+    "const ",
+    "let ",
+    "return ",
+    "function ",
+    "import ",
+    "=>",
+    "//",
+    "::",
+    "$ ",
+    "> ",
+)
+_CODE_SYNTAX_CHARS = frozenset("{}[]();:=")
+
+
 def detect_monospace_font(
     patch: np.ndarray,
     bg_rgb: np.ndarray,
     text: str,
 ) -> Optional[str]:
     """
-    Detect tabular/monospace numeric readouts (e.g. Order Book prices
-    '98,409.50', '1.428 BTC', timestamps '14:20PM', card digits '09/28')
+    Detect monospace typography for:
+    1. Tabular/monospace numeric readouts (e.g. Order Book prices '98,409.50',
+       '1.428 BTC', timestamps '14:20PM', card digits '09/28'), and
+    2. Source code & terminal/CLI lines (tokens like 'const ', 'let ',
+       'return ', 'function ', 'import ', '=>', '//', '::', '$ ', '> ', or
+       >= 2 syntax chars from '{}[]();:=')
     from character content + uniform horizontal glyph pitch.
     Returns 'JetBrains Mono' when monospace, else None.
     """
     stripped = text.strip()
     if len(stripped) < 4 or patch.ndim != 3 or patch.shape[1] < 24:
         return None
+
+    has_code_token = any(tok in stripped for tok in _CODE_CLI_TOKENS)
+    syntax_count = sum(1 for ch in stripped if ch in _CODE_SYNTAX_CHARS)
+    is_code_or_terminal = has_code_token or syntax_count >= 2
+
     digit_count = sum(1 for ch in stripped if ch.isdigit())
-    if digit_count < 4:
-        return None
-    # Restrict to financial/numeric/timestamp/code readouts (avoid prose sentences)
     non_space = [ch for ch in stripped if not ch.isspace()]
-    if digit_count / max(len(non_space), 1) < 0.45:
-        return None
     allowed_alpha = {"b", "t", "c", "u", "s", "d", "e", "r", "a", "p", "m", "k"}
-    if any(ch.isalpha() and ch.lower() not in allowed_alpha for ch in non_space):
+    is_numeric_readout = (
+        digit_count >= 4
+        and (digit_count / max(len(non_space), 1)) >= 0.45
+        and not any(ch.isalpha() and ch.lower() not in allowed_alpha for ch in non_space)
+    )
+
+    if not (is_numeric_readout or is_code_or_terminal):
         return None
 
     # Measure horizontal glyph center-to-center pitch variance
@@ -900,7 +965,7 @@ def detect_monospace_font(
     if len(glyph_centers) < 4:
         return None
     pitches = np.diff(np.array(glyph_centers, dtype=np.float32))
-    # Ignore wide word spaces (e.g. between '1.428' and 'BTC')
+    # Ignore wide word spaces (e.g. between '1.428' and 'BTC' or code tokens)
     med_p = float(np.median(pitches))
     if med_p <= 1.0:
         return None
@@ -908,6 +973,13 @@ def detect_monospace_font(
     if char_pitches.size < 3:
         return None
     cv = float(np.std(char_pitches) / max(float(np.mean(char_pitches)), 1e-3))
+
+    if is_code_or_terminal:
+        if cv <= 0.18:
+            return "JetBrains Mono"
+        return None
+
+    # Numeric/financial readout branch:
     # In proportional sans-serif fonts (e.g. Inter Bold "$128,450"), digits have
     # tabular pitch, but ',' and '.' are significantly narrower than digits
     # (creating a short pitch < 0.78 * med_p). True monospace fonts give ',' and
