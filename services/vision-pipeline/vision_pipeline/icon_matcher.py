@@ -108,10 +108,6 @@ _ICON_SVG_BODIES: dict[str, str] = {
         '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/>'
         '<path d="M8 7h8"/><path d="M8 11h8"/><path d="M8 15h5"/>'
     ),
-    "briefcase": (
-        '<rect x="2" y="7" width="20" height="14" rx="2"/>'
-        '<path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>'
-    ),
     "wifi": (
         '<path d="M5 12.55a11 11 0 0 1 14.08 0"/>'
         '<path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>'
@@ -254,9 +250,6 @@ def _rasterize_template(name: str) -> tuple[np.ndarray, float]:
         line(8, 7, 16, 7)
         line(8, 11, 16, 11)
         line(8, 15, 13, 15)
-    elif name == "briefcase":
-        rect(2, 7, 20, 14)
-        poly([(8, 7), (8, 3), (16, 3), (16, 7)])
     elif name == "wifi":
         cv2.ellipse(canvas, _pt(12, 20), (int(round(10 * _TMPL_SIZE / 24.0)), int(round(10 * _TMPL_SIZE / 24.0))), 0, 225, 315, 255, t, cv2.LINE_AA)
         cv2.ellipse(canvas, _pt(12, 20), (int(round(6 * _TMPL_SIZE / 24.0)), int(round(6 * _TMPL_SIZE / 24.0))), 0, 225, 315, 255, t, cv2.LINE_AA)

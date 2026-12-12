@@ -18,6 +18,7 @@ from vision_pipeline.detector import (
     OmniParserDetector,
     OpenCVContourDetector,
     _estimate_dpi_scale,
+    _is_circular_avatar,
 )
 from vision_pipeline.icon_matcher import match_lucide_icon
 from vision_pipeline.models import (
@@ -39,6 +40,7 @@ from vision_pipeline.vectorizer import (
     vectorize_chart,
     vectorize_donut_chart,
     vectorize_icon,
+    vectorize_timeline_connector,
 )
 
 _TEXT_HEAVY_IMAGE_OCR_THRESHOLD = 3
@@ -237,11 +239,11 @@ def _expand_chart_bounds_for_upper_gridlines(
     parent_containers: Sequence[BoundingBox],
 ) -> BoundingBox:
     """
-    When a chart's Canny contour box tightly hugs the curve peak, upper
-    horizontal dashed/solid gridlines sitting *above* the curve peak inside
-    the same plot card can be clipped out. Probe the band above `bounds.y`
-    (stopping below any chart-header OCR text or parent card top edge) and
-    expand `bounds.y` upward if horizontal gridlines exist there.
+    When a chart's Canny contour box tightly hugs the curve peak/trough,
+    horizontal dashed/solid gridlines sitting *above* the curve peak or *below*
+    the curve trough inside the same plot area can be clipped out. Probe both
+    upper and lower bands (stopping cleanly before header/axis OCR text or
+    enclosing card edges) and expand `bounds` to include all plot gridlines.
     """
     if bounds.width < 240.0 or bounds.height < 80.0:
         return bounds
@@ -250,55 +252,85 @@ def _expand_chart_bounds_for_upper_gridlines(
     x1 = max(0, int(round(bounds.x)))
     x2 = min(img_w, int(round(bounds.x2)))
     y_cur = max(0, int(round(bounds.y)))
-    if x2 - x1 < 120 or y_cur < 24:
+    y_bot_cur = min(img_h, int(round(bounds.y2)))
+    if x2 - x1 < 120:
         return bounds
 
-    # Determine safe upper ceiling from enclosing container + header OCR text
-    y_ceil = max(0, y_cur - int(round(min(bounds.height * 0.65, 260.0))))
-    for pb in parent_containers:
-        if containment_ratio(bounds, pb) >= 0.85 and pb.area > bounds.area * 1.15:
-            y_ceil = max(y_ceil, int(round(pb.y)) + 8)
-    for reg in ocr_regions:
-        # Stop below non-axis header labels sitting above the chart in the same column
-        if (
-            reg.bounds.y2 <= bounds.y + 4.0
-            and reg.bounds.y2 >= y_ceil
-            and reg.bounds.x2 > bounds.x + bounds.width * 0.12
-            and reg.bounds.x < bounds.x2 - bounds.width * 0.12
-            and len(reg.text.strip()) >= 4
-        ):
-            y_ceil = max(y_ceil, int(round(reg.bounds.y2)) + 4)
+    # 1. Probe upward band above `bounds.y`
+    new_y = bounds.y
+    if y_cur >= 24:
+        y_ceil = max(0, y_cur - int(round(min(bounds.height * 0.65, 280.0))))
+        for pb in parent_containers:
+            if containment_ratio(bounds, pb) >= 0.85 and pb.area > bounds.area * 1.15:
+                y_ceil = max(y_ceil, int(round(pb.y)) + 8)
+        for reg in ocr_regions:
+            if (
+                reg.bounds.y2 <= bounds.y + 4.0
+                and reg.bounds.y2 >= y_ceil
+                and reg.bounds.x2 > bounds.x + bounds.width * 0.12
+                and reg.bounds.x < bounds.x2 - bounds.width * 0.12
+                and len(reg.text.strip()) >= 4
+            ):
+                y_ceil = max(y_ceil, int(round(reg.bounds.y2)) + 4)
 
-    if y_cur - y_ceil < 16:
-        return bounds
+        if y_cur - y_ceil >= 16:
+            probe_y2 = min(img_h, y_cur + 16)
+            probe = arr[y_ceil:probe_y2, x1:x2, :3].astype(np.float32)
+            if probe.shape[0] >= 14 and probe.shape[1] >= 48:
+                bg = np.array(chart_bg_rgb, dtype=np.float32)
+                dist = np.linalg.norm(probe - bg, axis=2)
+                chroma = np.max(probe, axis=2) - np.min(probe, axis=2)
+                bg_chroma = float(np.max(bg) - np.min(bg))
+                upper_lines = _detect_horizontal_gridlines(
+                    probe, dist, chroma, bg_chroma, 0, y_ceil
+                )
+                above = [gy for gy, _, _ in upper_lines if gy < bounds.y - 6.0]
+                if above:
+                    cand_y = max(float(y_ceil), min(above) - 10.0)
+                    if bounds.y - cand_y > 4.0:
+                        new_y = cand_y
 
-    probe_y2 = min(img_h, y_cur + 12)
-    probe = arr[y_ceil:probe_y2, x1:x2, :3].astype(np.float32)
-    if probe.shape[0] < 14 or probe.shape[1] < 48:
-        return bounds
+    # 2. Probe downward band below `bounds.y2` (e.g. bottom baseline dashed gridline)
+    new_y2 = bounds.y2
+    if img_h - y_bot_cur >= 20:
+        y_floor = min(img_h, y_bot_cur + int(round(min(bounds.height * 0.35, 160.0))))
+        for pb in parent_containers:
+            if containment_ratio(bounds, pb) >= 0.85 and pb.area > bounds.area * 1.15:
+                y_floor = min(y_floor, int(round(pb.y2)) - 8)
+        for reg in ocr_regions:
+            if (
+                reg.bounds.y >= bounds.y2 - 4.0
+                and reg.bounds.y <= y_floor
+                and reg.bounds.x2 > bounds.x
+                and reg.bounds.x < bounds.x2
+            ):
+                y_floor = min(y_floor, int(round(reg.bounds.y)) - 4)
 
-    bg = np.array(chart_bg_rgb, dtype=np.float32)
-    dist = np.linalg.norm(probe - bg, axis=2)
-    chroma = np.max(probe, axis=2) - np.min(probe, axis=2)
-    bg_chroma = float(np.max(bg) - np.min(bg))
+        if y_floor - y_bot_cur >= 14:
+            probe_y1 = max(0, y_bot_cur - 16)
+            probe_dn = arr[probe_y1:y_floor, x1:x2, :3].astype(np.float32)
+            if probe_dn.shape[0] >= 14 and probe_dn.shape[1] >= 48:
+                bg = np.array(chart_bg_rgb, dtype=np.float32)
+                dist = np.linalg.norm(probe_dn - bg, axis=2)
+                chroma = np.max(probe_dn, axis=2) - np.min(probe_dn, axis=2)
+                bg_chroma = float(np.max(bg) - np.min(bg))
+                lower_lines = _detect_horizontal_gridlines(
+                    probe_dn, dist, chroma, bg_chroma, 0, probe_y1
+                )
+                below = [gy for gy, _, _ in lower_lines if gy > bounds.y2 + 4.0]
+                if below:
+                    cand_y2 = min(float(y_floor), max(below) + 10.0)
+                    if cand_y2 - bounds.y2 > 4.0:
+                        new_y2 = cand_y2
 
-    upper_lines = _detect_horizontal_gridlines(
-        probe, dist, chroma, bg_chroma, 0, y_ceil
-    )
-    above = [gy for gy, _, _ in upper_lines if gy < bounds.y - 6.0]
-    if not above:
-        return bounds
-
-    new_y = max(float(y_ceil), min(above) - 8.0)
-    delta_y = bounds.y - new_y
-    if delta_y <= 4.0:
+    if new_y == bounds.y and new_y2 == bounds.y2:
         return bounds
 
     return BoundingBox(
         x=bounds.x,
         y=round(new_y, 2),
         width=bounds.width,
-        height=round(bounds.height + delta_y, 2),
+        height=round(max(bounds.height, new_y2 - new_y), 2),
     )
 
 
@@ -383,11 +415,19 @@ class VisionPipeline:
                 )
             )
             if el.kind == "ICON":
+                # Never drop verified parametric timeline connectors (conn-*)
+                if el.id.startswith("conn-"):
+                    reconciled_detected.append(el)
+                    continue
                 # If a pill/chip (e.g. "1D") was small enough to be classified
-                # as ICON but strictly encloses an OCR label, promote it to BUTTON
-                # with a smooth pill radius instead of vectorizing it as an octagon.
+                # as ICON but strictly encloses a real multi-char OCR label,
+                # promote it to BUTTON with a smooth pill radius. Never promote
+                # a single-symbol glyph contour (e.g. 18x18 "+" inside "+ New Rule")!
                 encloses_label = any(
-                    containment_ratio(reg.bounds, el.bounds) >= 0.80
+                    len(reg.text.strip()) >= 2
+                    and el.bounds.width >= 26.0 * dpi_scale
+                    and el.bounds.height >= 18.0 * dpi_scale
+                    and containment_ratio(reg.bounds, el.bounds) >= 0.80
                     and el.bounds.area >= reg.bounds.area * 1.8
                     for reg in ocr_regions
                 )
@@ -502,21 +542,32 @@ class VisionPipeline:
                 cleaned_detected.append(el)
             reconciled_detected = cleaned_detected
 
-        # Promote square outer ICON badges that strictly enclose an inner ICON
-        # (e.g. subtle circular containers behind AWS Cloud or Blue Bottle Coffee)
-        # into clean circular CONTAINER frames so they render as crisp circles
-        # instead of noisy double-traced vector blobs.
+        # Promote ONLY truly circular filled outer ICON badges enclosing a smaller
+        # inner ICON (e.g. dark circular badges behind AWS Cloud & Blue Bottle Coffee)
+        # into circular CONTAINER frames. Leave rounded-square / pentagon outline
+        # icons (e.g. Markets nav icon, Backspace key) untouched as smooth vectors.
         icon_elements = [el for el in reconciled_detected if el.kind == "ICON"]
         if len(icon_elements) >= 2:
             promoted_detected: list[DetectedElement] = []
             for el in reconciled_detected:
                 if (
                     el.kind == "ICON"
-                    and 0.82 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.22
+                    and not el.id.startswith("conn-")
+                    and 0.85 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.18
+                    and _is_circular_avatar(
+                        arr,
+                        int(round(el.bounds.x)),
+                        int(round(el.bounds.y)),
+                        max(1, int(round(el.bounds.width))),
+                        max(1, int(round(el.bounds.height))),
+                    )
                     and any(
                         other is not el
+                        and not other.id.startswith("conn-")
                         and containment_ratio(other.bounds, el.bounds) >= 0.85
-                        and el.bounds.area >= other.bounds.area * 2.2
+                        and el.bounds.area >= other.bounds.area * 2.5
+                        and max(other.bounds.width, other.bounds.height)
+                        <= min(el.bounds.width, el.bounds.height) * 0.68
                         for other in icon_elements
                     )
                 ):
@@ -529,6 +580,30 @@ class VisionPipeline:
                 else:
                     promoted_detected.append(el)
             reconciled_detected = promoted_detected
+
+        # Drop mangled CONTAINER contours that overlap verified vertical timeline
+        # connectors (conn-*) so the crisp parametric connector SVG renders cleanly.
+        conn_boxes = [
+            el.bounds
+            for el in reconciled_detected
+            if el.kind == "ICON" and el.id.startswith("conn-")
+        ]
+        if conn_boxes:
+            reconciled_detected = [
+                el
+                for el in reconciled_detected
+                if not (
+                    el.kind in ("CONTAINER", "BUTTON")
+                    and _count_ocr_centers_inside(el.bounds, ocr_regions) == 0
+                    and any(
+                        compute_iou(el.bounds, cb) >= 0.25
+                        or containment_ratio(el.bounds, cb) >= 0.55
+                        or containment_ratio(cb, el.bounds) >= 0.70
+                        and el.bounds.area <= cb.area * 2.5
+                        for cb in conn_boxes
+                    )
+                )
+            ]
 
         ocr_elements = [
             DetectedElement(
@@ -551,7 +626,7 @@ class VisionPipeline:
         circular_nodes = [
             el
             for el in merged
-            if el.kind in ("IMAGE", "BUTTON")
+            if el.kind in ("IMAGE", "BUTTON", "CONTAINER")
             and el.corner_radius is not None
             and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
             and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
@@ -565,13 +640,68 @@ class VisionPipeline:
                     and any(
                         cn is not el
                         and containment_ratio(cn.bounds, el.bounds) >= 0.85
-                        and el.bounds.area <= cn.bounds.area * 2.4
+                        and el.bounds.area <= cn.bounds.area * 2.6
                         for cn in circular_nodes
                     )
                 ):
                     continue
                 pruned_merged.append(el)
             merged = pruned_merged
+
+        # Identify toggle switches (pill track + circular thumb, zero OCR text)
+        # so we strip spurious antialiased border edges and center thumbs cleanly.
+        toggle_track_ids: set[str] = set()
+        toggle_thumb_updates: dict[str, BoundingBox] = {}
+        toggle_drop_ids: set[str] = set()
+        for track in merged:
+            if track.kind not in ("BUTTON", "CONTAINER"):
+                continue
+            tw, th = track.bounds.width, track.bounds.height
+            if not (16.0 * dpi_scale <= th <= 44.0 * dpi_scale and 1.45 <= (tw / max(th, 1.0)) <= 2.35):
+                continue
+            if _count_ocr_centers_inside(track.bounds, ocr_regions) > 0:
+                continue
+            if track.corner_radius is None or track.corner_radius < th * 0.35:
+                continue
+            inner_cands = [
+                el
+                for el in merged
+                if el is not track
+                and el.kind in ("CONTAINER", "BUTTON", "ICON")
+                and containment_ratio(el.bounds, track.bounds) >= 0.80
+                and 0.78 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.28
+                and th * 0.55 <= el.bounds.height <= th * 0.98
+            ]
+            if not inner_cands:
+                continue
+            # Pick the cleanest circular thumb and drop duplicate inner fragments
+            thumb = max(inner_cands, key=lambda c: c.bounds.area)
+            toggle_track_ids.add(track.id)
+            for extra in merged:
+                if (
+                    extra is not track
+                    and extra is not thumb
+                    and extra.kind in ("CONTAINER", "BUTTON", "ICON")
+                    and containment_ratio(extra.bounds, track.bounds) >= 0.75
+                ):
+                    toggle_drop_ids.add(extra.id)
+            inset = max(2.0, round((th - thumb.bounds.height) / 2.0, 1))
+            inset = max(2.0, min(inset, th * 0.16))
+            diam = round(max(8.0, th - 2.0 * inset), 2)
+            # Snap thumb cleanly to left (OFF) or right (ON) side of pill track
+            thumb_cx = thumb.bounds.x + thumb.bounds.width / 2.0
+            track_cx = track.bounds.x + tw / 2.0
+            new_tx = (
+                round(track.bounds.x2 - inset - diam, 2)
+                if thumb_cx >= track_cx
+                else round(track.bounds.x + inset, 2)
+            )
+            new_ty = round(track.bounds.y + inset, 2)
+            toggle_thumb_updates[thumb.id] = BoundingBox(
+                x=new_tx, y=new_ty, width=diam, height=diam
+            )
+        if toggle_drop_ids:
+            merged = [el for el in merged if el.id not in toggle_drop_ids]
 
         colored: list[DetectedElement] = []
         for el in merged:
@@ -617,24 +747,45 @@ class VisionPipeline:
                 "stroke_hex": stroke,
             }
 
-            if el.kind == "ICON":
+            if el.id in toggle_track_ids:
+                updates["stroke_hex"] = None
+                updates["corner_radius"] = round(el.bounds.height / 2.0, 2)
+                updates["colors"] = sampled.model_copy(update={"stroke_hex": None})
+            elif el.id in toggle_thumb_updates:
+                new_tb = toggle_thumb_updates[el.id]
+                updates["kind"] = "CONTAINER"
+                updates["bounds"] = new_tb
+                updates["corner_radius"] = round(new_tb.height / 2.0, 2)
+                updates["stroke_hex"] = None
+                updates["colors"] = sampled.model_copy(update={"stroke_hex": None})
+
+            if el.kind == "ICON" and el.id not in toggle_thumb_updates:
                 patch = _crop_patch(arr, el.bounds)
                 ext_bg_rgb = _sample_exterior_bg_rgb(arr, el.bounds, canvas_bg_rgb)
-                matched = match_lucide_icon(patch, ext_bg_rgb)
-                if matched is not None:
-                    updates["svg_path"] = matched.svg_markup
-                    updates["icon_name"] = matched.icon_name
-                    updates["colors"] = sampled.model_copy(
-                        update={"foreground_hex": matched.foreground_hex}
-                    )
-                else:
-                    vec = vectorize_icon(patch, ext_bg_rgb)
-                    if vec is not None:
-                        svg_markup, fg_hex = vec
+                if el.id.startswith("conn-"):
+                    cvec = vectorize_timeline_connector(patch, ext_bg_rgb)
+                    if cvec is not None:
+                        svg_markup, fg_hex = cvec
                         updates["svg_path"] = svg_markup
                         updates["colors"] = sampled.model_copy(
                             update={"foreground_hex": fg_hex}
                         )
+                else:
+                    matched = match_lucide_icon(patch, ext_bg_rgb)
+                    if matched is not None:
+                        updates["svg_path"] = matched.svg_markup
+                        updates["icon_name"] = matched.icon_name
+                        updates["colors"] = sampled.model_copy(
+                            update={"foreground_hex": matched.foreground_hex}
+                        )
+                    else:
+                        vec = vectorize_icon(patch, ext_bg_rgb)
+                        if vec is not None:
+                            svg_markup, fg_hex = vec
+                            updates["svg_path"] = svg_markup
+                            updates["colors"] = sampled.model_copy(
+                                update={"foreground_hex": fg_hex}
+                            )
             elif el.kind == "CHART":
                 patch = _crop_patch(arr, el.bounds)
                 if el.id.startswith("donut-"):
@@ -687,16 +838,11 @@ class VisionPipeline:
                         dpi_scale=dpi_scale,
                     )
                 else:
-                    inner = (
-                        patch[6:-6, 6:-6]
-                        if patch.shape[0] > 16 and patch.shape[1] > 16
-                        else patch
-                    )
-                    med = np.median(inner.reshape(-1, 3), axis=0)
-                    chart_bg_rgb = (
-                        int(round(med[0])),
-                        int(round(med[1])),
-                        int(round(med[2])),
+                    # Sample chart background from the exterior ring / top-left
+                    # surface instead of the whole chart median (which gets
+                    # polluted by translucent green/blue area fills).
+                    chart_bg_rgb = _sample_exterior_bg_rgb(
+                        arr, el.bounds, canvas_bg_rgb
                     )
                     parent_container_boxes = [
                         other.bounds

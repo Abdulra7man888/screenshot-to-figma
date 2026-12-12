@@ -910,6 +910,10 @@ def _extract_grouped_micro_icons(
     bg_est = cv2.medianBlur(arr, min(k_bg, 51))
     diff = np.linalg.norm(arr.astype(np.float32) - bg_est.astype(np.float32), axis=2)
     fg = (diff >= 26.0).astype(np.uint8) * 255
+    # Capture dimmer status-bar signal bars (e.g. dimmed modal backdrop on Swap)
+    if img_h > img_w * 1.4:
+        sb_h = max(16, int(img_h * 0.055))
+        fg[:sb_h, :] = np.where(diff[:sb_h, :] >= 16.0, 255, fg[:sb_h, :]).astype(np.uint8)
 
     # Keep only small individual stroke components (thin bars, arcs, dots)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg)
@@ -1163,6 +1167,140 @@ def _extract_candlestick_charts(
     return charts
 
 
+def _extract_timeline_connectors(
+    arr: np.ndarray,
+    dpi_scale: float,
+    existing_elements: list[DetectedElement],
+) -> list[DetectedElement]:
+    """
+    Detect vertical glowing step/flowchart connectors (e.g. purple ●—|—● stems
+    bridging stacked IF -> THEN -> LIMIT rule cards) from saturated narrow
+    vertical chroma components sitting in the gap between sibling cards.
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    img_h, img_w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
+    mask = np.where(chroma >= 38.0, 255, 0).astype(np.uint8)
+
+    k_v = cv2.getStructuringElement(cv2.MORPH_RECT, (3, max(5, int(round(7 * dpi_scale)))))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_v)
+
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+    min_h = max(36, int(round(32 * dpi_scale)))
+    max_h = max(180, int(round(110 * dpi_scale)))
+    max_w = max(44, int(round(36 * dpi_scale)))
+    min_w = max(8, int(round(8 * dpi_scale)))
+
+    # Stacked host cards that connectors can bridge between, and chart regions to ignore
+    cards = [
+        el.bounds
+        for el in existing_elements
+        if el.kind == "CONTAINER"
+        and el.bounds.width >= 160.0 * dpi_scale
+        and el.bounds.height >= 40.0 * dpi_scale
+    ]
+    chart_boxes = [
+        el.bounds
+        for el in existing_elements
+        if el.id.startswith(("candle-", "donut-"))
+    ]
+
+    connectors: list[DetectedElement] = []
+    idx = 0
+    for lbl in range(1, n_lbl):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+            continue
+        if (bw / max(float(bh), 1.0)) > 0.68:
+            continue
+
+        cx = x + bw / 2.0
+        cy = y + bh / 2.0
+        if any(cb.x <= cx <= cb.x2 and cb.y <= cy <= cb.y2 for cb in chart_boxes):
+            continue
+
+        # Intrinsic dumbbell (●—|—●) shape check: continuous narrow vertical stem
+        # centered between wider symmetric circular bulbs at top and bottom.
+        sub = labels[y : y + bh, x : x + bw] == lbl
+        row_w = np.sum(sub, axis=1).astype(np.float32)
+        t_end = max(2, int(bh * 0.28))
+        b_start = min(bh - 2, int(bh * 0.72))
+        m_start = max(t_end, int(bh * 0.34))
+        m_end = min(b_start, int(bh * 0.66))
+        is_dumbbell = False
+        if m_end > m_start:
+            top_w = float(np.max(row_w[:t_end]))
+            bot_w = float(np.max(row_w[b_start:]))
+            mid_w = float(np.median(row_w[m_start:m_end]))
+            mid_nonzero = float(np.mean(row_w[m_start:m_end] > 0))
+            if (
+                mid_nonzero >= 0.85
+                and 1.0 <= mid_w <= max(10.0 * dpi_scale, bw * 0.45)
+                and top_w >= mid_w * 1.75
+                and bot_w >= mid_w * 1.75
+                and max(top_w, bot_w) <= max(1.0, min(top_w, bot_w)) * 1.65
+            ):
+                t_xs = np.nonzero(sub[:t_end])[1]
+                m_xs = np.nonzero(sub[m_start:m_end])[1]
+                b_xs = np.nonzero(sub[b_start:])[1]
+                if t_xs.size and m_xs.size and b_xs.size:
+                    tx = float(np.mean(t_xs))
+                    mx = float(np.mean(m_xs))
+                    bx_c = float(np.mean(b_xs))
+                    max_shift = max(abs(tx - mx), abs(bx_c - mx), abs(tx - bx_c))
+                    if max_shift <= max(3.5, bw * 0.22):
+                        is_dumbbell = True
+
+        # Fallback: bridges between an upper card and a distinct lower card
+        bridges_two = False
+        if not is_dumbbell and len(cards) >= 2:
+            upper_cards = [
+                cb
+                for cb in cards
+                if cb.x <= cx <= cb.x2
+                and (y - 16.0 * dpi_scale) <= cb.y2 <= (y + bh * 0.55)
+            ]
+            lower_cards = [
+                cb
+                for cb in cards
+                if cb.x <= cx <= cb.x2
+                and (y + bh * 0.45) <= cb.y <= (y + bh + 16.0 * dpi_scale)
+            ]
+            bridges_two = any(
+                lc.y >= uc.y2 - 4.0 for uc in upper_cards for lc in lower_cards
+            )
+
+        if not (is_dumbbell or bridges_two):
+            continue
+
+        pad = max(4, int(round(4 * dpi_scale)))
+        px1 = max(0, x - pad)
+        py1 = max(0, y - pad)
+        px2 = min(img_w, x + bw + pad)
+        py2 = min(img_h, y + bh + pad)
+        connectors.append(
+            DetectedElement(
+                id=f"conn-{idx}",
+                kind="ICON",
+                bounds=BoundingBox(
+                    x=float(px1),
+                    y=float(py1),
+                    width=float(px2 - px1),
+                    height=float(py2 - py1),
+                ),
+                confidence=0.93,
+            )
+        )
+        idx += 1
+
+    return connectors
+
+
 class OpenCVContourDetector(ElementDetector):
     """
     Deterministic UI contour detector that works offline/CPU-only and in CI.
@@ -1268,12 +1406,16 @@ class OpenCVContourDetector(ElementDetector):
             )
             donut_charts = _extract_donut_charts(arr, dpi_scale)
             candlestick_charts = _extract_candlestick_charts(arr, dpi_scale, elements)
+            connectors = _extract_timeline_connectors(
+                arr, dpi_scale, elements + donut_charts + candlestick_charts
+            )
         except ImportError:
             primitives = []
             dividers = []
             micro_icons = []
             donut_charts = []
             candlestick_charts = []
+            connectors = []
 
         # Avoid duplicating contour boxes that already match a primitive closely
         existing_boxes = [el.bounds for el in elements]
@@ -1308,6 +1450,31 @@ class OpenCVContourDetector(ElementDetector):
         for cc in candlestick_charts:
             elements.append(cc)
             existing_boxes.append(cc.bounds)
+
+        if connectors:
+            # Drop small partial ICON fragments (e.g. a connector's top bulb)
+            # that are already covered by a full timeline connector.
+            cleaned_elems: list[DetectedElement] = []
+            for el in elements:
+                if el.kind == "ICON" and not el.id.startswith("conn-"):
+                    covered_by_conn = False
+                    for conn in connectors:
+                        ix1 = max(el.bounds.x, conn.bounds.x)
+                        iy1 = max(el.bounds.y, conn.bounds.y)
+                        ix2 = min(el.bounds.x2, conn.bounds.x2)
+                        iy2 = min(el.bounds.y2, conn.bounds.y2)
+                        if ix2 > ix1 and iy2 > iy1:
+                            inter = (ix2 - ix1) * (iy2 - iy1)
+                            if inter / max(el.bounds.area, 1.0) >= 0.45:
+                                covered_by_conn = True
+                                break
+                    if covered_by_conn:
+                        continue
+                cleaned_elems.append(el)
+            elements = cleaned_elems
+            for conn in connectors:
+                elements.append(conn)
+                existing_boxes.append(conn.bounds)
 
         # Keep divider lines that are not redundant perimeter borders of detected boxes
         for div in dividers:

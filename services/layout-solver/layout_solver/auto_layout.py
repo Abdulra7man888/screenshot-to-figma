@@ -322,18 +322,37 @@ def infer_auto_layout(
             else "VERTICAL"
         )
         if mode == "HORIZONTAL":
-            primary = _infer_primary_alignment(
-                container_bounds.width,
-                padding.left,
-                padding.right,
-                [],
-                [child.width],
+            # Compact CTA buttons & pill chips (e.g. 'IF', 'Review Swap') with
+            # a single short label roughly centered should snap to CENTER even
+            # if OCR tight-box right-padding differs slightly from left-padding.
+            is_centered_pill = (
+                container_bounds.height <= 145.0
+                and padding.left >= 10.0
+                and padding.right >= 10.0
+                and child.width <= container_bounds.width * 0.72
+                and abs(padding.left - padding.right)
+                <= max(18.0, container_bounds.width * 0.10)
             )
-            counter = _infer_counter_alignment(
-                container_bounds.y,
-                container_bounds.y2,
-                [child.y],
-                [child.y2],
+            primary = (
+                "CENTER"
+                if is_centered_pill
+                else _infer_primary_alignment(
+                    container_bounds.width,
+                    padding.left,
+                    padding.right,
+                    [],
+                    [child.width],
+                )
+            )
+            counter = (
+                "CENTER"
+                if is_centered_pill
+                else _infer_counter_alignment(
+                    container_bounds.y,
+                    container_bounds.y2,
+                    [child.y],
+                    [child.y2],
+                )
             )
         else:
             primary = _infer_primary_alignment(
@@ -664,6 +683,24 @@ _Z_ORDER_RANK: dict[str, int] = {
 
 
 def _z_order_key(node: SolvedNode) -> tuple[int, float, float, float, str]:
+    # Enforce clean z-order layering:
+    # 0 = Large structural cards & sheets (largest first -> painted in back)
+    # 1 = Images
+    # 2 = Vectors (charts, icons)
+    # 3 = Text
+    # 4 = Floating overlay controls (step connectors conn-*, floating circular
+    #     action buttons like Swap ↑↓, and compact elevated chart tooltips)
+    if node.id.startswith("conn-"):
+        return (4, 0.0, node.bounds.y, node.bounds.x, node.id)
+    if (
+        node.kind == "FRAME"
+        and node.element is not None
+        and node.element.corner_radius is not None
+        and node.element.corner_radius >= min(node.bounds.width, node.bounds.height) * 0.45
+        and 0.85 <= (node.bounds.width / max(node.bounds.height, 1.0)) <= 1.18
+        and 48.0 <= node.bounds.width <= 180.0
+    ):
+        return (4, -node.bounds.area, node.bounds.y, node.bounds.x, node.id)
     rank = _Z_ORDER_RANK.get(node.kind, 2)
     area_key = -node.bounds.area if node.kind in ("FRAME", "IMAGE") else 0.0
     return (rank, area_key, node.bounds.y, node.bounds.x, node.id)

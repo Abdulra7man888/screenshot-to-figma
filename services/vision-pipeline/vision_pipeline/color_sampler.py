@@ -74,11 +74,61 @@ def _detect_gradient(patch: np.ndarray, threshold: float = 28.0) -> bool:
     return False
 
 
+def _sample_mode_rgb(pixels: np.ndarray) -> np.ndarray:
+    """
+    Compute the exact dominant surface color via 4-unit quantized 3D RGB
+    histogram mode, refined by the median of all pixels within ±8 RGB of the
+    modal peak. Recovers true flat CSS hex values (±1 RGB) even when text,
+    icons, borders, or inner badges occupy 25-40% of the patch.
+    """
+    if pixels.shape[0] == 0:
+        return np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    if pixels.shape[0] < 16:
+        return np.median(pixels, axis=0)
+
+    q = np.clip((pixels // 4).astype(np.int32), 0, 63)
+    packed = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    vals, counts = np.unique(packed, return_counts=True)
+    top_val = int(vals[int(np.argmax(counts))])
+    peak = np.array(
+        [
+            (top_val // 4096) * 4 + 2,
+            ((top_val // 64) % 64) * 4 + 2,
+            (top_val % 64) * 4 + 2,
+        ],
+        dtype=np.float32,
+    )
+    near = pixels[np.linalg.norm(pixels - peak, axis=1) <= 10.0]
+    if near.shape[0] >= 4:
+        return np.median(near, axis=0)
+    return np.median(pixels, axis=0)
+
+
 def sample_canvas_background(image: Image.Image) -> str:
+    """
+    Sample true root canvas background color. On portrait mobile screens where
+    a dimmed top backdrop sits behind an elevated bottom modal sheet (e.g.
+    #07090E top bar vs #131722 lower modal sheet), prefer the darker top
+    backdrop so the elevated modal sheet preserves its distinct surface layer.
+    """
     arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+    h, w, _ = arr.shape
+    if h > w * 1.3 and h >= 400:
+        top_band = arr[: max(6, int(h * 0.08)), :, :].reshape(-1, 3)
+        bot_band = arr[int(h * 0.40) :, :4, :].reshape(-1, 3)
+        top_mode = _sample_mode_rgb(top_band)
+        bot_mode = _sample_mode_rgb(bot_band)
+        # If the top band is distinctly darker/different from the lower side
+        # edges (modal bottom sheet over dimmed backdrop), use the top backdrop.
+        if (
+            float(np.linalg.norm(top_mode - bot_mode)) >= 8.0
+            and _luminance(top_mode) < _luminance(bot_mode) - 3.0
+        ):
+            return rgb_to_hex(int(top_mode[0]), int(top_mode[1]), int(top_mode[2]))
+
     border = _extract_border_pixels(arr, border_px=3)
-    med = np.median(border, axis=0)
-    return rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
+    mode_rgb = _sample_mode_rgb(border)
+    return rgb_to_hex(int(mode_rgb[0]), int(mode_rgb[1]), int(mode_rgb[2]))
 
 
 def _sample_high_contrast_foreground(
@@ -376,19 +426,37 @@ def sample_region_colors(
                     int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
                 )
     elif h >= 14 and w >= 14:
-        inset_ring = _extract_inset_ring(patch, inset=4)
-        bg_rgb = np.median(inset_ring, axis=0)
+        inset = 5 if (h >= 28 and w >= 28) else 3
+        inner_surface = patch[inset:-inset, inset:-inset, :].reshape(-1, 3)
+        bg_rgb = (
+            _sample_mode_rgb(inner_surface)
+            if inner_surface.size >= 16 * 3
+            else np.median(_extract_inset_ring(patch, inset=4), axis=0)
+        )
         # Inspect the outermost 2px border band (tolerant of ±1px box alignment).
         # Bright white cards/tooltips often have crisp subtle #E2E8F0 borders (~12 RGB delta).
         border_band = _extract_border_pixels(patch, border_px=2)
         border_dists = np.linalg.norm(border_band - bg_rgb, axis=1)
         border_thresh = 11.0 if _luminance(bg_rgb) >= 240.0 else 18.0
         distinct_mask = border_dists >= border_thresh
+        # Exclude rounded-corner exterior bleed on pill tracks by sampling the
+        # straight middle 50% of top/bottom edges when verifying a real border.
         if np.mean(distinct_mask) >= 0.25:
-            stroke_rgb = np.median(border_band[distinct_mask], axis=0)
-            stroke_hex = rgb_to_hex(
-                int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
+            mid_x1 = max(0, w // 4)
+            mid_x2 = max(mid_x1 + 1, w - w // 4)
+            mid_edges = np.concatenate(
+                [
+                    patch[:2, mid_x1:mid_x2, :].reshape(-1, 3),
+                    patch[h - 2 :, mid_x1:mid_x2, :].reshape(-1, 3),
+                ],
+                axis=0,
             )
+            mid_dists = np.linalg.norm(mid_edges - bg_rgb, axis=1)
+            if float(np.mean(mid_dists >= border_thresh)) >= 0.22:
+                stroke_rgb = np.median(mid_edges[mid_dists >= border_thresh], axis=0)
+                stroke_hex = rgb_to_hex(
+                    int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
+                )
     else:
         border_pixels = _extract_border_pixels(patch, border_px=border_px)
         bg_rgb = np.median(border_pixels, axis=0)
@@ -469,9 +537,10 @@ def estimate_font_weight_hint(
     text_height: float,
 ) -> int:
     """
-    Estimate a Figma-compatible font weight hint (400, 500, 600, or 700) from
-    foreground ink stroke density inside the tight text crop combined with text
-    height.
+    Estimate a Figma-compatible font weight hint (400, 500, 600, or 700) using
+    distance-transform stroke-width ratio (`2 * stroke_radius / cap_height`),
+    which is invariant to letter-spacing, monospace vs proportional tracking,
+    and dark vs light polarity.
     """
     if patch.ndim != 3 or patch.size == 0:
         return 700 if text_height >= 32.0 else (600 if text_height >= 24.0 else 400)
@@ -487,31 +556,53 @@ def estimate_font_weight_hint(
     peak_dist = float(np.percentile(fg_dists, 90))
     ink_mask = dist_2d >= max(24.0, peak_dist * 0.45)
     ys, xs = np.nonzero(ink_mask)
-    if ys.size < 4:
+    if ys.size < 6:
         return 700 if text_height >= 32.0 else 400
+
+    cap_h = max(6.0, float(int(ys.max()) - int(ys.min()) + 1))
+
+    # Measure true stroke width via 2x-upscaled Euclidean distance transform
+    # when OpenCV is available (accurate for both wide monospace digits and
+    # tight proportional body copy at any DPI).
+    try:
+        import cv2  # type: ignore[import-not-found]
+
+        tight_u8 = (
+            ink_mask[
+                int(ys.min()) : int(ys.max()) + 1,
+                int(xs.min()) : int(xs.max()) + 1,
+            ].astype(np.uint8)
+            * 255
+        )
+        up = cv2.resize(
+            tight_u8,
+            (max(2, tight_u8.shape[1] * 2), max(2, tight_u8.shape[0] * 2)),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        dt = cv2.distanceTransform(up, cv2.DIST_L2, 3)
+        dt_vals = dt[up > 0]
+        if dt_vals.size >= 8:
+            # 85th percentile of distance-transform radius corresponds to stroke
+            # centerline half-width; divide by 2 for 2x upscale -> full stroke = p85
+            stroke_px = float(np.percentile(dt_vals, 85))
+            ratio = stroke_px / cap_h
+            if ratio >= 0.145:
+                return 700
+            if ratio >= 0.118:
+                return 600
+            if ratio >= 0.098:
+                return 500
+            return 400
+    except ImportError:
+        pass
 
     tight_crop = ink_mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     density = float(np.mean(tight_crop))
-
-    if text_height >= 32.0:
-        if density >= 0.28:
-            return 700
-        if density >= 0.20:
-            return 600
-        return 500
-    if text_height >= 22.0:
-        if density >= 0.34:
-            return 700
-        if density >= 0.26:
-            return 600
-        if density >= 0.20:
-            return 500
-        return 400
-    if density >= 0.40:
+    if density >= 0.36:
         return 700
-    if density >= 0.32:
+    if density >= 0.28:
         return 600
-    if density >= 0.24:
+    if density >= 0.22:
         return 500
     return 400
 

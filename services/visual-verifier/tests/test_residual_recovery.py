@@ -156,3 +156,49 @@ def test_renderer_supports_linear_gradient_and_inline_svg_arcs() -> None:
     # Donut ring pixel at (25+18, 25) -> canvas (93, 85) is purple
     ring_px = rendered.getpixel((93, 85))
     assert ring_px[2] > 180
+
+
+def test_modal_sheet_recovery_avoids_spurious_text_pills() -> None:
+    # Portrait screen with dimmed top backdrop #090C11 and bottom modal sheet #141822
+    img = Image.new("RGB", (300, 600), "#090C11")
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([0, 150, 300, 600], radius=24, fill="#141822")
+    # Plain title text sitting directly on the modal sheet (no pill behind it!)
+    draw.rectangle([40, 190, 180, 206], fill="#F8FAFC")
+
+    ir_doc = {
+        "version": "1.0",
+        "canvas": {"width": 300.0, "height": 600.0, "backgroundColor": "#090C11"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root",
+            "type": "FRAME",
+            "bounds": {"x": 0.0, "y": 0.0, "width": 300.0, "height": 600.0},
+            "visible": True,
+            "opacity": 1.0,
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#090C11"}],
+            "children": [
+                {
+                    "id": "title-txt",
+                    "name": "Instant Swap",
+                    "type": "TEXT",
+                    "bounds": {"x": 40.0, "y": 190.0, "width": 140.0, "height": 16.0},
+                    "visible": True,
+                    "opacity": 1.0,
+                    "characters": "Instant Swap",
+                    "fontFamily": "Inter",
+                    "fontSize": 16.0,
+                    "fontWeight": 600,
+                    "color": "#F8FAFC",
+                }
+            ],
+        },
+    }
+
+    verifier = VisualVerifier(renderer=PillowPreviewRenderer())
+    result = verifier.verify_and_repair(_to_png_bytes(img), ir_doc, max_passes=1)
+
+    assert "res-sheet-0" in result.repaired_node_ids
+    assert not any(nid.startswith("res-pill-") for nid in result.repaired_node_ids)

@@ -163,3 +163,61 @@ def test_circular_avatar_detection_sets_half_diameter_corner_radius() -> None:
     arr = np.asarray(canvas, dtype=np.uint8)
 
     assert _is_circular_avatar(arr, 40, 40, 64, 64) is True
+
+
+def test_chart_vectorizer_emits_bezier_dashed_gridlines_and_glowing_dot() -> None:
+    img = Image.new("RGB", (360, 180), "#0C0F14")
+    draw = ImageDraw.Draw(img)
+    # Two horizontal dashed gridlines
+    for gy in (50, 110):
+        for gx in range(10, 350, 12):
+            draw.line([(gx, gy), (gx + 5, gy)], fill="#242C3A", width=1)
+    # Smooth emerald curve with highlight dot at peak
+    xs = np.linspace(12, 348, 48)
+    ys = 120.0 - np.sin(np.linspace(0, np.pi, 48)) * 75.0
+    pts = [(float(x), float(y)) for x, y in zip(xs, ys)]
+    draw.line(pts, fill="#10B981", width=3)
+    draw.ellipse([174, 39, 186, 51], fill="#10B981")
+
+    svg = vectorize_chart(np.asarray(img, dtype=np.uint8), (12, 15, 20))
+    assert svg is not None
+    assert " C " in svg
+    assert "stroke-dasharray" in svg
+    assert "<circle " in svg
+
+
+def test_timeline_connector_detection_and_vectorization() -> None:
+    from vision_pipeline.detector import _extract_timeline_connectors
+    from vision_pipeline.vectorizer import vectorize_timeline_connector
+
+    canvas = Image.new("RGB", (300, 240), "#10141E")
+    draw = ImageDraw.Draw(canvas)
+    # Purple vertical dumbbell connector (●—|—●) at center x=150, y=80..150
+    draw.ellipse([137, 80, 163, 106], fill="#6366F1")
+    draw.line([(150, 93), (150, 137)], fill="#6366F1", width=3)
+    draw.ellipse([137, 124, 163, 150], fill="#6366F1")
+    arr = np.asarray(canvas, dtype=np.uint8)
+
+    conns = _extract_timeline_connectors(arr, dpi_scale=1.0, existing_elements=[])
+    assert len(conns) == 1
+    b = conns[0].bounds
+    patch = arr[int(b.y) : int(b.y2), int(b.x) : int(b.x2)]
+    result = vectorize_timeline_connector(patch, (16, 20, 30))
+    assert result is not None
+    svg, color_hex = result
+    assert color_hex == "#6366F1"
+    assert svg.count("<circle ") == 4
+    assert svg.count("<line ") == 1
+
+
+def test_dimmed_modal_backdrop_and_ocr_spacing_normalization() -> None:
+    from vision_pipeline.color_sampler import sample_canvas_background
+    from vision_pipeline.ocr import _normalize_ocr_spacing
+
+    # Portrait mobile modal: dimmed top #090C11, lower modal sheet #141822
+    img = Image.new("RGB", (400, 800), "#141822")
+    ImageDraw.Draw(img).rectangle([0, 0, 400, 180], fill="#090C11")
+    assert sample_canvas_background(img) == "#090C11"
+
+    assert _normalize_ocr_spacing("14:20PM") == "14:20 PM"
+    assert _normalize_ocr_spacing("FX Rate Alert(USD/SAR)") == "FX Rate Alert (USD/SAR)"

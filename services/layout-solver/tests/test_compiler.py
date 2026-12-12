@@ -230,3 +230,87 @@ def test_compiler_emits_text_auto_resize_and_width_safe_font_size() -> None:
 
     body = by_id["body-copy"]
     assert body["textAutoResize"] == "HEIGHT"
+
+
+def test_compiler_syncs_button_symbol_label_and_vertical_column_fonts() -> None:
+    extraction = VisionExtractionResult(
+        image_width=400,
+        image_height=400,
+        canvas_background_hex="#0C0F14",
+        elements=[
+            # "+ New Rule" button where '+' OCR box is tiny vs 'New Rule'
+            DetectedElement(
+                id="btn-new",
+                kind="BUTTON",
+                bounds=BoundingBox(x=240, y=20, width=130, height=40),
+                confidence=0.95,
+                colors=SampledColors(background_hex="#4F46E5", foreground_hex="#FFFFFF"),
+            ),
+            DetectedElement(
+                id="txt-plus",
+                kind="TEXT",
+                bounds=BoundingBox(x=256, y=34, width=12, height=12),
+                confidence=0.92,
+                text="+",
+                colors=SampledColors(background_hex="#4F46E5", foreground_hex="#FFFFFF"),
+            ),
+            DetectedElement(
+                id="txt-label",
+                kind="TEXT",
+                bounds=BoundingBox(x=276, y=30, width=80, height=20),
+                confidence=0.97,
+                text="New Rule",
+                colors=SampledColors(background_hex="#4F46E5", foreground_hex="#FFFFFF"),
+            ),
+            # Right-aligned legend amounts in a vertical column with noisy box heights
+            DetectedElement(
+                id="amt-1",
+                kind="TEXT",
+                bounds=BoundingBox(x=280, y=120, width=80, height=26),
+                confidence=0.97,
+                text="$1,798",
+                colors=SampledColors(background_hex="#0C0F14", foreground_hex="#FFFFFF"),
+            ),
+            DetectedElement(
+                id="amt-2",
+                kind="TEXT",
+                bounds=BoundingBox(x=280, y=160, width=80, height=26),
+                confidence=0.97,
+                text="$1,027",
+                colors=SampledColors(background_hex="#0C0F14", foreground_hex="#FFFFFF"),
+            ),
+            DetectedElement(
+                id="amt-3",
+                kind="TEXT",
+                bounds=BoundingBox(x=295, y=200, width=65, height=34),
+                confidence=0.97,
+                text="$813",
+                colors=SampledColors(background_hex="#0C0F14", foreground_hex="#FFFFFF"),
+            ),
+        ],
+        root_element_ids=["btn-new", "amt-1", "amt-2", "amt-3"],
+    )
+    # Nest button texts inside btn-new
+    extraction.elements[0].children_ids = ["txt-plus", "txt-label"]
+
+    doc = IRCompiler().compile(extraction)
+
+    def find_by_id(node: dict, target: str) -> dict | None:
+        if node.get("id") == target:
+            return node
+        for c in node.get("children") or []:
+            hit = find_by_id(c, target)
+            if hit is not None:
+                return hit
+        return None
+
+    plus_node = find_by_id(doc["root"], "txt-plus")
+    label_node = find_by_id(doc["root"], "txt-label")
+    assert plus_node is not None and label_node is not None
+    assert plus_node["fontSize"] == label_node["fontSize"]
+
+    a1 = find_by_id(doc["root"], "amt-1")
+    a2 = find_by_id(doc["root"], "amt-2")
+    a3 = find_by_id(doc["root"], "amt-3")
+    assert a1 is not None and a2 is not None and a3 is not None
+    assert a1["fontSize"] == a2["fontSize"] == a3["fontSize"]

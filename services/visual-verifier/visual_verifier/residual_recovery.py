@@ -542,6 +542,14 @@ def _recover_missing_modal_sheet(
     if isinstance(children, list):
         children.insert(0, sheet_frame)
         recovered_ids.append(sheet_id)
+        # Update uncovered canvas pixels in rend_arr below sheet_top to the
+        # recovered sheet fill so subsequent pill/badge/dot checks compare
+        # against the modal sheet surface instead of the old dimmed backdrop.
+        root_bg = np.median(rend_arr[: max(8, sheet_top // 2), :].reshape(-1, 3), axis=0)
+        bg_uncovered = ~covered[sheet_top:, :] & (
+            np.linalg.norm(rend_arr[sheet_top:, :] - root_bg, axis=2) <= 10.0
+        )
+        rend_arr[sheet_top:, :][bg_uncovered] = med
 
 
 def recover_missing_residuals(
@@ -566,7 +574,7 @@ def recover_missing_residuals(
         rend_rgb = rend_rgb.resize(orig_rgb.size, Image.Resampling.BILINEAR)
 
     orig_arr = np.asarray(orig_rgb, dtype=np.float32)
-    rend_arr = np.asarray(rend_rgb, dtype=np.float32)
+    rend_arr = np.array(rend_rgb, dtype=np.float32, copy=True)
     img_w, img_h = orig_rgb.size
     dpi_scale = _estimate_dpi_scale(img_w, img_h)
 

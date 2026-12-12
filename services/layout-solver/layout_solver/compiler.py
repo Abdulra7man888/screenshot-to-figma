@@ -54,44 +54,130 @@ def compute_auto_layout_coverage(document: dict[str, Any]) -> tuple[float, int, 
     return coverage, multi_child, auto_layout
 
 
-def _normalize_sibling_row_font_sizes(children: list[dict[str, Any]]) -> None:
+def _normalize_sibling_row_font_sizes(
+    children: list[dict[str, Any]],
+    parent_bounds: Optional[dict[str, Any]] = None,
+) -> None:
     """
-    Snap horizontally aligned sibling TEXT labels (e.g. table headers, tab-bar
-    labels, action labels, chart x-axis ticks) to a consistent median fontSize
-    so minor OCR polygon height jitter does not produce jagged sibling sizes.
+    Snap horizontally aligned sibling TEXT labels (table headers, tab-bar
+    labels, action labels, numpad rows, AND 2-item button '+ Label' pairs) to
+    a consistent median fontSize, and harmonize vertically stacked sibling
+    columns (e.g. legend labels and right-aligned currency amounts).
     """
     text_nodes = [c for c in children if c.get("type") == "TEXT" and c.get("bounds")]
-    if len(text_nodes) < 3:
+    if len(text_nodes) < 2:
         return
 
-    rows: list[list[dict[str, Any]]] = []
-    for node in sorted(text_nodes, key=lambda n: float(n["bounds"]["y"])):
-        b = node["bounds"]
-        cy = float(b["y"]) + float(b["height"]) / 2.0
-        bh = max(1.0, float(b["height"]))
-        placed = False
-        for row in rows:
-            ref_b = row[0]["bounds"]
-            ref_cy = float(ref_b["y"]) + float(ref_b["height"]) / 2.0
-            ref_h = max(1.0, float(ref_b["height"]))
-            if abs(cy - ref_cy) <= max(bh, ref_h) * 0.55:
-                row.append(node)
-                placed = True
-                break
-        if not placed:
-            rows.append([node])
+    # 1. Compact button 2-item symbol + label sync (e.g. "+" + "New Rule")
+    if len(text_nodes) == 2 and parent_bounds is not None:
+        pw = float(parent_bounds.get("width", 0.0))
+        ph = float(parent_bounds.get("height", 0.0))
+        if pw <= 520.0 and ph <= 130.0:
+            a, b = text_nodes[0], text_nodes[1]
+            ac = str(a.get("characters", "")).strip()
+            bc = str(b.get("characters", "")).strip()
+            cy_a = float(a["bounds"]["y"]) + float(a["bounds"]["height"]) / 2.0
+            cy_b = float(b["bounds"]["y"]) + float(b["bounds"]["height"]) / 2.0
+            if abs(cy_a - cy_b) <= max(float(a["bounds"]["height"]), float(b["bounds"]["height"])) * 0.65:
+                if len(ac) == 1 and ac in ("+", "-", "×", "→", "←") and len(bc) >= 2:
+                    a["fontSize"] = b.get("fontSize", a.get("fontSize", 14.0))
+                    a["fontWeight"] = b.get("fontWeight", a.get("fontWeight", 600))
+                elif len(bc) == 1 and bc in ("+", "-", "×", "→", "←") and len(ac) >= 2:
+                    b["fontSize"] = a.get("fontSize", b.get("fontSize", 14.0))
+                    b["fontWeight"] = a.get("fontWeight", b.get("fontWeight", 600))
 
-    for row in rows:
-        if len(row) < 3:
-            continue
-        sizes = [float(n.get("fontSize", 14.0)) for n in row]
-        min_s, max_s = min(sizes), max(sizes)
-        all_short_keys = all(len(str(n.get("characters", "")).strip()) <= 2 for n in row)
-        max_ratio = 1.9 if all_short_keys else 1.5
-        if min_s > 0 and (max_s / min_s) <= max_ratio:
-            snapped = round(float(median(sizes)) * 2.0) / 2.0
-            for n in row:
-                n["fontSize"] = snapped
+    # 2. Horizontally aligned sibling rows (3+ items)
+    if len(text_nodes) >= 3:
+        rows: list[list[dict[str, Any]]] = []
+        for node in sorted(text_nodes, key=lambda n: float(n["bounds"]["y"])):
+            b = node["bounds"]
+            cy = float(b["y"]) + float(b["height"]) / 2.0
+            bh = max(1.0, float(b["height"]))
+            placed = False
+            for row in rows:
+                ref_b = row[0]["bounds"]
+                ref_cy = float(ref_b["y"]) + float(ref_b["height"]) / 2.0
+                ref_h = max(1.0, float(ref_b["height"]))
+                if abs(cy - ref_cy) <= max(bh, ref_h) * 0.55:
+                    row.append(node)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([node])
+
+        for row in rows:
+            if len(row) < 3:
+                continue
+            sizes = [float(n.get("fontSize", 14.0)) for n in row]
+            min_s, max_s = min(sizes), max(sizes)
+            all_short_keys = all(
+                len(str(n.get("characters", "")).strip()) <= 2 for n in row
+            )
+            max_ratio = 1.9 if all_short_keys else 1.5
+            if min_s > 0 and (max_s / min_s) <= max_ratio:
+                snapped = round(float(median(sizes)) * 2.0) / 2.0
+                for n in row:
+                    n["fontSize"] = snapped
+
+    # 3. Vertically stacked sibling columns (3+ items sharing left OR right edge,
+    #    e.g. legend labels Housing/Food/Travel/Software or right-aligned $1,798/$1,027/$813/$642).
+    if len(text_nodes) >= 3:
+        for edge_mode in ("left", "right"):
+            cols: list[list[dict[str, Any]]] = []
+            for node in sorted(text_nodes, key=lambda n: float(n["bounds"]["x"])):
+                nb = node["bounds"]
+                edge_val = (
+                    float(nb["x"])
+                    if edge_mode == "left"
+                    else float(nb["x"]) + float(nb["width"])
+                )
+                placed = False
+                for col in cols:
+                    rb = col[0]["bounds"]
+                    ref_val = (
+                        float(rb["x"])
+                        if edge_mode == "left"
+                        else float(rb["x"]) + float(rb["width"])
+                    )
+                    if abs(edge_val - ref_val) <= 18.0:
+                        col.append(node)
+                        placed = True
+                        break
+                if not placed:
+                    cols.append([node])
+
+            for col in cols:
+                if len(col) < 3:
+                    continue
+                # Ensure distinct vertical rows (not colliding)
+                col_sorted = sorted(col, key=lambda n: float(n["bounds"]["y"]))
+                if any(
+                    float(col_sorted[i + 1]["bounds"]["y"])
+                    < float(col_sorted[i]["bounds"]["y"]) + float(col_sorted[i]["bounds"]["height"]) * 0.5
+                    for i in range(len(col_sorted) - 1)
+                ):
+                    continue
+                sizes = [float(n.get("fontSize", 14.0)) for n in col_sorted]
+                min_s, max_s = min(sizes), max(sizes)
+                if min_s > 0 and (max_s / min_s) <= 1.55:
+                    snapped = round(float(median(sizes)) * 2.0) / 2.0
+                    for n in col_sorted:
+                        n["fontSize"] = snapped
+                # Harmonize right-aligned numeric/currency column fontFamily & weight
+                if edge_mode == "right" and all(
+                    any(ch.isdigit() for ch in str(n.get("characters", "")))
+                    for n in col_sorted
+                ):
+                    fams = [str(n.get("fontFamily", "Inter")) for n in col_sorted]
+                    if "JetBrains Mono" in fams and fams.count("JetBrains Mono") >= len(fams) / 2:
+                        target_fam = "JetBrains Mono"
+                    else:
+                        target_fam = max(set(fams), key=fams.count)
+                    weights = [int(n.get("fontWeight") or 400) for n in col_sorted]
+                    target_w = int(round(float(median(weights)) / 100.0) * 100)
+                    for n in col_sorted:
+                        n["fontFamily"] = target_fam
+                        n["fontWeight"] = max(400, min(700, target_w))
 
 
 class IRCompiler:
@@ -146,18 +232,34 @@ class IRCompiler:
             if node.kind == "TEXT":
                 el = node.element
                 characters = el.text if el and el.text is not None else ""
-                height_based = node.bounds.height * 0.70
                 stripped = characters.strip()
+                has_descenders = any(ch in stripped for ch in "gjpqy")
+                digit_or_upper = sum(
+                    1 for ch in stripped if ch.isdigit() or ch.isupper()
+                )
+                is_cap_numeric = (
+                    len(stripped) >= 2
+                    and not has_descenders
+                    and (digit_or_upper / max(len(stripped), 1)) >= 0.45
+                )
+                # Tight OCR boxes around descender-free digits/amounts (e.g.
+                # '1,500.00', '$148,920.45', '$1,240') span cap-height only (~0.84x).
+                height_factor = 0.84 if is_cap_numeric else 0.72
+                height_based = node.bounds.height * height_factor
                 if (
                     "\n" not in characters
                     and len(stripped) >= 3
                     and node.bounds.width > 0
                 ):
-                    width_cap = node.bounds.width / max(len(stripped) * 0.52, 1.0)
+                    is_mono_hint = bool(
+                        el and el.font_family_hint and "mono" in el.font_family_hint.lower()
+                    )
+                    char_advance = 0.58 if is_mono_hint else 0.52
+                    width_cap = node.bounds.width / max(len(stripped) * char_advance, 1.0)
                     raw_font_size = min(height_based, width_cap)
                 else:
                     raw_font_size = height_based
-                font_size = round(max(10.0, min(72.0, raw_font_size)), 2)
+                font_size = round(max(10.0, min(140.0, raw_font_size)), 2)
                 is_single_line = (
                     "\n" not in characters
                     and node.bounds.height <= font_size * 2.2
@@ -291,7 +393,7 @@ class IRCompiler:
                     fills.append({"type": "SOLID", "color": bg_hex})
 
             compiled_children = [compile_node(child) for child in node.children]
-            _normalize_sibling_row_font_sizes(compiled_children)
+            _normalize_sibling_row_font_sizes(compiled_children, parent_bounds=bounds)
 
             frame_dict: dict[str, Any] = {
                 "id": node.id,

@@ -98,6 +98,8 @@ _RE_AMP_LEFT = re.compile(r"([A-Za-z]{2,})&([A-Za-z])")
 _RE_AMP_RIGHT = re.compile(r"([A-Za-z])&([A-Za-z]{2,})")
 _RE_COMMA_LETTER = re.compile(r",([A-Za-z])")
 _RE_PERIOD_SENTENCE = re.compile(r"(?<=[a-z])\.([A-Z])")
+_RE_TIME_MERIDIEM = re.compile(r"(\d{1,2}:\d{2})(AM|PM)\b")
+_RE_WORD_OPEN_PAREN = re.compile(r"([A-Za-z]{2,})\(([A-Za-z])")
 _RE_LEADING_MAGNIFIER = re.compile(r"^[QO](Search\b)")
 _RE_MULTI_SPACE = re.compile(r"\s{2,}")
 
@@ -138,10 +140,13 @@ def _normalize_ocr_spacing(text: str) -> str:
     s = _RE_AMP_LEFT.sub(r"\1 & \2", s)
     s = _RE_AMP_RIGHT.sub(r"\1 & \2", s)
 
-    # 2. Missing space after comma before a letter ("back,Alex" -> "back, Alex")
-    #    and after a sentence period ("Alex.Here" -> "Alex. Here").
+    # 2. Missing space after comma before a letter ("back,Alex" -> "back, Alex"),
+    #    sentence period ("Alex.Here" -> "Alex. Here"), timestamp meridiem
+    #    ("14:20PM" -> "14:20 PM"), and opening paren ("Alert(USD" -> "Alert (USD").
     s = _RE_COMMA_LETTER.sub(r", \1", s)
     s = _RE_PERIOD_SENTENCE.sub(r". \1", s)
+    s = _RE_TIME_MERIDIEM.sub(r"\1 \2", s)
+    s = _RE_WORD_OPEN_PAREN.sub(r"\1 (\2", s)
 
     # 3. Acronym followed by capitalized word ("USDValue" -> "USD Value")
     s = _RE_ACRONYM_TO_WORD.sub(r"\1 \2", s)
