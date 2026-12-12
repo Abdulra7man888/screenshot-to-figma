@@ -117,10 +117,11 @@ def sample_region_colors(
     image: Image.Image,
     bounds: BoundingBox,
     border_px: int = 2,
+    is_circular: bool = False,
 ) -> SampledColors:
     """
     Sample dominant background color, optional border stroke hex (for bordered
-    cards), and highest-contrast foreground/text hex color for `bounds`.
+    cards/circles), and highest-contrast foreground/text hex color for `bounds`.
     """
     rgb_img = image.convert("RGB")
     img_w, img_h = rgb_img.size
@@ -134,7 +135,29 @@ def sample_region_colors(
     h, w, _ = patch.shape
 
     stroke_hex: Optional[str] = None
-    if h >= 14 and w >= 14:
+    if is_circular and h >= 16 and w >= 16:
+        # For circular buttons/badges, sample interior fill from an inscribed
+        # annulus (0.58R..0.78R) and stroke from the circular rim (0.90R..1.0R)
+        # so the square bounding-box corners outside the circle never pollute fill.
+        cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+        radius = min(h, w) / 2.0
+        yy, xx = np.ogrid[:h, :w]
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        inner_annulus = patch[(rr >= radius * 0.58) & (rr <= radius * 0.78)]
+        if inner_annulus.size > 0:
+            bg_rgb = np.median(inner_annulus, axis=0)
+        else:
+            bg_rgb = np.median(_extract_inset_ring(patch, inset=4), axis=0)
+        rim_pixels = patch[(rr >= radius * 0.88) & (rr <= radius * 1.0)]
+        if rim_pixels.size > 0:
+            rim_dists = np.linalg.norm(rim_pixels - bg_rgb, axis=1)
+            distinct_rim = rim_dists >= 12.0
+            if np.mean(distinct_rim) >= 0.25:
+                stroke_rgb = np.median(rim_pixels[distinct_rim], axis=0)
+                stroke_hex = rgb_to_hex(
+                    int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
+                )
+    elif h >= 14 and w >= 14:
         inset_ring = _extract_inset_ring(patch, inset=4)
         bg_rgb = np.median(inset_ring, axis=0)
         # Inspect the outermost 2px border band (tolerant of ±1px box alignment)

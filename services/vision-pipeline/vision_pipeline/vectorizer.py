@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Optional
 
 import cv2  # type: ignore[import-not-found]
@@ -63,7 +64,8 @@ def vectorize_icon(
         peri = cv2.arcLength(contour, True)
         if peri <= 0.0:
             continue
-        approx = cv2.approxPolyDP(contour, 0.015 * peri, True)
+        eps = min(1.8, max(0.75, 0.004 * peri))
+        approx = cv2.approxPolyDP(contour, eps, True)
         if len(approx) < 3:
             approx = contour
         pts = approx.reshape(-1, 2)
@@ -93,49 +95,165 @@ def _detect_horizontal_gridlines(
     bg_chroma: float,
     ox: int,
     oy: int,
-) -> list[tuple[float, str]]:
+    curve_mask: Optional[np.ndarray] = None,
+) -> list[tuple[float, str, bool]]:
     """
-    Detect faint horizontal gridlines spanning >= 55% of the chart interior.
-    Returns a list of `(y_coord, hex_color)` tuples.
+    Detect solid or dashed horizontal gridlines spanning across the chart
+    interior — even where a gridline crosses a translucent gradient area fill —
+    by checking local vertical contrast against rows ±3px above and below.
+    Returns `(y_coord, hex_color, is_dashed)` tuples.
     """
+    inner_h, inner_w = inner.shape[:2]
+    if inner_h < 10 or inner_w < 24:
+        return []
+
+    non_curve = (
+        ~curve_mask
+        if curve_mask is not None
+        else np.ones((inner_h, inner_w), dtype=bool)
+    )
+
+    # Local vertical ridge test works over both flat backgrounds and smooth
+    # vertical gradient area fills (where row[r] ≈ average of r-step and r+step).
+    # Scale ridge offset by chart height so 4-5px retina dashed lines are caught.
+    step = max(3, min(7, int(round(inner_h / 75.0))))
+    if inner_h <= step * 2 + 2:
+        step = 3
+    ridge = np.zeros((inner_h, inner_w), dtype=bool)
+    diff_up = np.linalg.norm(inner[step:-step] - inner[: -2 * step], axis=2)
+    diff_dn = np.linalg.norm(inner[step:-step] - inner[2 * step :], axis=2)
+    ridge[step:-step] = (diff_up >= 7.0) & (diff_dn >= 7.0) & non_curve[step:-step]
+
+    # Also keep flat-background subtle test for 1px lines near top/bottom edges
     subtle = (
         (dist >= 6.0)
         & (dist <= 48.0)
         & (np.abs(chroma - bg_chroma) <= 16.0)
+        & non_curve
     )
-    row_cov = np.mean(subtle, axis=1)
-    grid_rows = np.nonzero(row_cov >= 0.55)[0]
-    if grid_rows.size == 0:
+    grid_px = ridge | subtle
+
+    row_cov = np.mean(grid_px, axis=1)
+    candidate_rows = np.nonzero(row_cov >= 0.22)[0]
+    grid_rows_list: list[int] = []
+    for r in candidate_rows.tolist():
+        xs = np.nonzero(grid_px[r])[0]
+        if (
+            xs.size >= 6
+            and int(xs[0]) <= int(inner_w * 0.25)
+            and int(xs[-1]) >= int(inner_w * 0.75)
+        ):
+            grid_rows_list.append(r)
+    if not grid_rows_list:
         return []
 
-    # Group contiguous rows into single gridline bands (1-3px thick)
+    # Group contiguous rows into single gridline bands (1-7px thick on retina)
+    max_band_thick = max(4, step + 1)
     bands: list[list[int]] = []
-    for r in grid_rows.tolist():
+    for r in grid_rows_list:
         if not bands or r > bands[-1][-1] + 2:
             bands.append([r])
         else:
             bands[-1].append(r)
 
-    lines: list[tuple[float, str]] = []
+    lines: list[tuple[float, str, bool]] = []
     for band in bands:
-        if len(band) > 4:
-            # Too thick to be a thin gridline
+        if len(band) > max_band_thick:
             continue
         y_center = float(np.mean(band)) + float(oy)
-        band_pixels = inner[band, :, :][subtle[band, :]]
+        band_mask = grid_px[band, :]
+        band_pixels = inner[band, :, :][band_mask]
         if band_pixels.size == 0:
             continue
         med = np.median(band_pixels, axis=0)
-        lines.append((y_center, rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))))
+        on_1d = np.any(band_mask, axis=0).astype(np.int8)
+        transitions = int(np.count_nonzero(np.diff(on_1d) == 1))
+        is_dashed = transitions >= 5 and float(np.mean(on_1d)) < 0.82
+        lines.append(
+            (y_center, rgb_to_hex(int(med[0]), int(med[1]), int(med[2])), is_dashed)
+        )
         if len(lines) >= 6:
             break
 
     return lines
 
 
+def _detect_vertical_dashed_lines(
+    inner: np.ndarray,
+    ox: int,
+    oy: int,
+    curve_mask: Optional[np.ndarray] = None,
+) -> list[tuple[float, float, float, str]]:
+    """
+    Detect vertical dashed drop-lines (e.g. tooltip crosshair drop-line down to
+    a timestamp label) via local horizontal ridge contrast against cols ±3px.
+    Returns `(x_coord, y_start, y_end, hex_color)` tuples.
+    """
+    inner_h, inner_w = inner.shape[:2]
+    if inner_h < 32 or inner_w < 24:
+        return []
+
+    non_curve = (
+        ~curve_mask
+        if curve_mask is not None
+        else np.ones((inner_h, inner_w), dtype=bool)
+    )
+    step = max(3, min(7, int(round(inner_w / 180.0))))
+    if inner_w <= step * 2 + 2:
+        step = 3
+    ridge = np.zeros((inner_h, inner_w), dtype=bool)
+    diff_l = np.linalg.norm(inner[:, step:-step] - inner[:, : -2 * step], axis=2)
+    diff_r = np.linalg.norm(inner[:, step:-step] - inner[:, 2 * step :], axis=2)
+    ridge[:, step:-step] = (diff_l >= 7.0) & (diff_r >= 7.0) & non_curve[:, step:-step]
+
+    col_cov = np.mean(ridge, axis=0)
+    cand_cols = np.nonzero(col_cov >= 0.18)[0]
+    if cand_cols.size == 0:
+        return []
+
+    max_band_thick = max(4, step + 1)
+    bands: list[list[int]] = []
+    for c in cand_cols.tolist():
+        if not bands or c > bands[-1][-1] + 2:
+            bands.append([c])
+        else:
+            bands[-1].append(c)
+
+    vlines: list[tuple[float, float, float, str]] = []
+    for band in bands:
+        if len(band) > max_band_thick:
+            continue
+        band_mask = ridge[:, band]
+        on_1d = np.any(band_mask, axis=1).astype(np.int8)
+        ys = np.nonzero(on_1d)[0]
+        if ys.size < 8:
+            continue
+        y_span = int(ys[-1]) - int(ys[0])
+        transitions = int(np.count_nonzero(np.diff(on_1d) == 1))
+        if y_span < int(inner_h * 0.35) or transitions < 4 or float(np.mean(on_1d)) >= 0.82:
+            continue
+        band_pixels = inner[:, band, :][band_mask]
+        if band_pixels.size == 0:
+            continue
+        med = np.median(band_pixels, axis=0)
+        vlines.append(
+            (
+                float(np.mean(band)) + float(ox),
+                float(int(ys[0]) + oy),
+                float(int(ys[-1]) + oy),
+                rgb_to_hex(int(med[0]), int(med[1]), int(med[2])),
+            )
+        )
+        if len(vlines) >= 2:
+            break
+
+    return vlines
+
+
 def vectorize_chart(
     patch: np.ndarray,
     bg_rgb: tuple[int, int, int],
+    mask_boxes: Sequence[tuple[int, int, int, int]] = (),
 ) -> Optional[str]:
     """
     Convert a cropped dark-mode or light-mode line/area chart RGB patch into
@@ -148,8 +266,19 @@ def vectorize_chart(
     if w < 48 or h < 32:
         return None
 
+    working = patch[:, :, :3].copy()
+    if mask_boxes:
+        bg_u8 = np.array(bg_rgb, dtype=np.uint8)
+        for mx1, my1, mx2, my2 in mask_boxes:
+            cx1 = max(0, min(w, int(mx1)))
+            cy1 = max(0, min(h, int(my1)))
+            cx2 = max(0, min(w, int(mx2)))
+            cy2 = max(0, min(h, int(my2)))
+            if cx2 > cx1 and cy2 > cy1:
+                working[cy1:cy2, cx1:cx2] = bg_u8
+
     pad = 4 if (h >= 40 and w >= 56) else 2
-    inner = patch[pad:-pad, pad:-pad, :3].astype(np.float32)
+    inner = working[pad:-pad, pad:-pad, :3].astype(np.float32)
     inner_h, inner_w = inner.shape[:2]
     if inner_h < 16 or inner_w < 32:
         return None
@@ -237,9 +366,19 @@ def vectorize_chart(
 
     has_area_fill = (fill_cols / max(len(raw_pts), 1)) >= 0.30 and fill_y_max > 0.0
 
-    # Detect faint horizontal gridlines
+    # Detect faint horizontal gridlines (solid or dashed) and vertical dashed
+    # drop-lines on full-sized charts (skip compact sparklines which have none).
     bg_chroma = float(np.max(bg) - np.min(bg))
-    gridlines = _detect_horizontal_gridlines(inner, dist, chroma, bg_chroma, pad, pad)
+    if w >= 240 and h >= 100:
+        gridlines = _detect_horizontal_gridlines(
+            inner, dist, chroma, bg_chroma, pad, pad, curve_mask=curve_mask
+        )
+        vlines = _detect_vertical_dashed_lines(inner, pad, pad, curve_mask=curve_mask)
+    else:
+        gridlines = []
+        vlines = []
+    dash_px = max(4, min(12, int(round(w / 110.0))))
+    grid_stroke_w = 1.5 if w >= 700 else 1
 
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
@@ -256,11 +395,20 @@ def vectorize_chart(
             "</defs>"
         )
 
-    for gy, ghex in gridlines:
+    for gy, ghex, is_dashed in gridlines:
+        dash_attr = f' stroke-dasharray="{dash_px} {dash_px}"' if is_dashed else ""
         parts.append(
             f'<line x1="{pad}" y1="{_format_coord(gy)}" x2="{w - pad}" '
-            f'y2="{_format_coord(gy)}" stroke="{ghex}" stroke-width="1" '
-            f'opacity="0.45"/>'
+            f'y2="{_format_coord(gy)}" stroke="{ghex}" stroke-width="{grid_stroke_w}"'
+            f'{dash_attr} opacity="0.6"/>'
+        )
+
+    for vx, vy1, vy2, vhex in vlines:
+        parts.append(
+            f'<line x1="{_format_coord(vx)}" y1="{_format_coord(vy1)}" '
+            f'x2="{_format_coord(vx)}" y2="{_format_coord(vy2)}" stroke="{vhex}" '
+            f'stroke-width="{grid_stroke_w}" stroke-dasharray="{dash_px} {dash_px}" '
+            f'opacity="0.65"/>'
         )
 
     if has_area_fill:

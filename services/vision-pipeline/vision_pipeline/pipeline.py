@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from io import BytesIO
 from typing import Optional
@@ -12,7 +13,12 @@ from vision_pipeline.color_sampler import (
     sample_region_colors,
     sample_text_appearance,
 )
-from vision_pipeline.detector import ElementDetector, OpenCVContourDetector
+from vision_pipeline.detector import (
+    ElementDetector,
+    OmniParserDetector,
+    OpenCVContourDetector,
+)
+from vision_pipeline.icon_matcher import match_lucide_icon
 from vision_pipeline.models import (
     BoundingBox,
     DetectedElement,
@@ -23,11 +29,147 @@ from vision_pipeline.nms import (
     build_containment_tree,
     class_aware_nms,
     compute_iou,
+    containment_ratio,
 )
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
 from vision_pipeline.vectorizer import vectorize_chart, vectorize_icon
 
-_TEXT_HEAVY_IMAGE_OCR_THRESHOLD = 6
+_TEXT_HEAVY_IMAGE_OCR_THRESHOLD = 3
+_CHART_MAX_OCR_LABELS = 2
+
+
+def _expand_box(box: BoundingBox, pad_x: float, pad_y: float) -> BoundingBox:
+    return BoundingBox(
+        x=max(0.0, box.x - pad_x),
+        y=max(0.0, box.y - pad_y),
+        width=box.width + 2.0 * pad_x,
+        height=box.height + 2.0 * pad_y,
+    )
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0x2E80 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF
+
+
+def _filter_icon_misread_ocr(
+    ocr_regions: Sequence[OCRRegion],
+    detected: Sequence[DetectedElement],
+    img_height: int = 0,
+) -> list[OCRRegion]:
+    """
+    Filter spurious OCR hallucinations that sit directly on top of UI graphics:
+    1. 1-3 char CJK noise on predominantly ASCII UIs ('品', '日', '三》').
+    2. 1-char arrow/symbol misreads (e.g. '7', 'K' for '↗') inside square icon buttons.
+    3. Repeated-char icon noise ('00' on bar-chart tab icon, 'sss' on coffee steam).
+    4. Short 1-2 char emblem text ('B') fully inside a small cropped IMAGE badge
+       (which already renders the emblem in its cropped pixels).
+    """
+    if not ocr_regions:
+        return []
+    all_chars = [ch for r in ocr_regions for ch in r.text if not ch.isspace()]
+    if not all_chars:
+        return list(ocr_regions)
+    ascii_ratio = sum(1 for ch in all_chars if ord(ch) < 128) / float(len(all_chars))
+
+    icon_boxes = [el.bounds for el in detected if el.kind == "ICON"]
+    small_badge_images = [
+        el.bounds
+        for el in detected
+        if el.kind == "IMAGE"
+        and max(el.bounds.width, el.bounds.height) <= 180.0
+        and 0.75 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.35
+    ]
+    square_icon_buttons = [
+        el.bounds
+        for el in detected
+        if el.kind in ("CONTAINER", "BUTTON", "ICON")
+        and 40.0 <= el.bounds.width <= 200.0
+        and 0.85 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.15
+    ]
+
+    _ARROW_MISREAD_CHARS = frozenset({"7", "K", "V", "/", "\\", "^", "v", "<", ">", "L", "J"})
+    _REPEAT_NOISE_CHARS = frozenset({"0", "o", "s", "l", "i", "|"})
+
+    filtered: list[OCRRegion] = []
+    for reg in ocr_regions:
+        stripped = reg.text.strip()
+        # Drop emblem text inside cropped logo/avatar IMAGE badges (e.g. 'B' on BTC)
+        if len(stripped) <= 2 and any(
+            containment_ratio(reg.bounds, img_b) >= 0.85 for img_b in small_badge_images
+        ):
+            continue
+
+        # Drop single-char arrow misreads ('7', 'K') or repeated-char steam/stroke
+        # noise ('sss') centered inside a square icon button with no other text.
+        is_repeat_noise = (
+            2 <= len(stripped) <= 3
+            and len(set(stripped.lower())) == 1
+            and stripped.lower()[0] in _REPEAT_NOISE_CHARS
+        )
+        if (stripped in _ARROW_MISREAD_CHARS or is_repeat_noise) and any(
+            containment_ratio(reg.bounds, btn_b) >= 0.85
+            and _count_ocr_centers_inside(btn_b, ocr_regions) == 1
+            for btn_b in square_icon_buttons
+        ):
+            continue
+
+        # Drop repeated-zero/stroke hallucinations ('00' on Analytics bar-chart icon)
+        # sitting in the bottom tab-bar icon strip directly above a tab label.
+        if (
+            is_repeat_noise
+            and img_height > 0
+            and reg.bounds.y >= img_height * 0.84
+            and any(
+                other is not reg
+                and other.bounds.y > reg.bounds.y2
+                and (other.bounds.y - reg.bounds.y2) <= reg.bounds.height * 2.5
+                and min(reg.bounds.x2, other.bounds.x2)
+                > max(reg.bounds.x, other.bounds.x)
+                for other in ocr_regions
+            )
+        ):
+            continue
+
+        # Drop stray short CJK hallucinations ('品', '日', '三》') on overwhelmingly
+        # ASCII/Latin UIs even when thin status-bar icons missed contour detection.
+        has_cjk = any(_is_cjk_char(ch) for ch in stripped)
+        if ascii_ratio >= 0.85 and len(stripped) <= 3 and has_cjk:
+            continue
+
+        if ascii_ratio >= 0.70 and icon_boxes:
+            is_cjk_noise = len(stripped) <= 2 and has_cjk
+            is_punct_noise = (
+                len(stripped) == 1
+                and not stripped.isalnum()
+                and stripped not in ("%", "$", "+", "-")
+            )
+            if is_cjk_noise or is_punct_noise:
+                overlaps_icon = any(
+                    compute_iou(reg.bounds, ib) >= 0.25
+                    or containment_ratio(reg.bounds, _expand_box(ib, 3.0, 3.0)) >= 0.55
+                    for ib in icon_boxes
+                )
+                if overlaps_icon:
+                    continue
+        filtered.append(reg)
+    return filtered
+
+
+def _has_dominant_ocr_label(
+    box: BoundingBox,
+    ocr_regions: Sequence[OCRRegion],
+) -> bool:
+    """Return True if an OCR text line inside `box` spans >= 30% of `box.width`."""
+    if box.width <= 0:
+        return False
+    for reg in ocr_regions:
+        cx = reg.bounds.x + reg.bounds.width / 2.0
+        cy = reg.bounds.y + reg.bounds.height / 2.0
+        if box.x < cx < box.x2 and box.y < cy < box.y2:
+            if reg.bounds.width >= box.width * 0.30:
+                return True
+    return False
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -107,7 +249,12 @@ class VisionPipeline:
         nms_iou_threshold: float = 0.5,
         containment_threshold: float = 0.85,
     ) -> None:
-        self.detector = detector or OpenCVContourDetector()
+        if detector is not None:
+            self.detector = detector
+        elif os.environ.get("VISION_MODEL_PATH"):
+            self.detector = OmniParserDetector(fallback_to_opencv=True)
+        else:
+            self.detector = OpenCVContourDetector()
         self.ocr_engine = ocr_engine or create_default_ocr_engine()
         self.nms_iou_threshold = nms_iou_threshold
         self.containment_threshold = containment_threshold
@@ -123,31 +270,117 @@ class VisionPipeline:
         canvas_bg_rgb = _hex_to_rgb(canvas_bg)
 
         detected = self.detector.detect(image)
-        ocr_regions = self.ocr_engine.extract_text(image)
+        raw_ocr_regions = self.ocr_engine.extract_text(image)
+        ocr_regions = _filter_icon_misread_ocr(
+            raw_ocr_regions, detected, img_height=height
+        )
 
-        # Guard against turning text-heavy cards/tables into IMAGE or CHART nodes:
-        # demote boxes containing a dense grid of OCR text back to CONTAINER
-        # so all inner text remains editable. Also drop thin bar primitives that
-        # directly coincide with an OCR text line.
+        expanded_ocr = [
+            _expand_box(
+                reg.bounds,
+                max(2.0, reg.bounds.height * 0.14),
+                max(2.0, reg.bounds.height * 0.14),
+            )
+            for reg in ocr_regions
+        ]
+
+        # Reconcile CV detections against OCR regions:
+        # 1. Drop glyph-as-ICON and word/digit-as-CONTAINER artifacts sitting
+        #    inside an OCR text box (prevents hundreds of fake letter icons on
+        #    high-DPI mobile screenshots and phantom boxes covering text).
+        # 2. Demote CHART candidates containing >= 2 OCR labels (or a wide text
+        #    label like a pill/KPI card) back to CONTAINER so cards/pills stay
+        #    editable frames instead of jagged chart vectors.
+        # 3. Demote text-heavy IMAGE candidates (>= 6 OCR regions) to CONTAINER.
         reconciled_detected: list[DetectedElement] = []
         for el in detected:
-            if (
+            is_divider = (
                 el.kind == "CONTAINER"
-                and el.bounds.height <= 16.0
-                and any(
-                    compute_iou(el.bounds, reg.bounds) >= 0.65
+                and (
+                    (el.bounds.height <= 3.0 and el.bounds.width >= 60.0)
+                    or (el.bounds.width <= 3.0 and el.bounds.height >= 60.0)
+                )
+            )
+            if el.kind == "ICON":
+                # If a pill/chip (e.g. "1D") was small enough to be classified
+                # as ICON but strictly encloses an OCR label, promote it to BUTTON
+                # with a smooth pill radius instead of vectorizing it as an octagon.
+                encloses_label = any(
+                    containment_ratio(reg.bounds, el.bounds) >= 0.80
+                    and el.bounds.area >= reg.bounds.area * 1.8
                     for reg in ocr_regions
                 )
+                if encloses_label:
+                    pill_r = el.corner_radius or round(
+                        min(el.bounds.width, el.bounds.height) / 2.0, 2
+                    )
+                    reconciled_detected.append(
+                        el.model_copy(update={"kind": "BUTTON", "corner_radius": pill_r})
+                    )
+                    continue
+                if any(
+                    containment_ratio(el.bounds, exp_box) >= 0.60
+                    for exp_box in expanded_ocr
+                ):
+                    continue
+
+            if el.kind == "CONTAINER" and not is_divider:
+                if el.bounds.height <= 16.0 and any(
+                    compute_iou(el.bounds, reg.bounds) >= 0.65
+                    for reg in ocr_regions
+                ):
+                    continue
+                is_text_artifact = any(
+                    (
+                        containment_ratio(el.bounds, exp_box) >= 0.65
+                        and el.bounds.area <= reg.bounds.area * 1.45
+                    )
+                    or (
+                        compute_iou(el.bounds, reg.bounds) >= 0.45
+                        and el.bounds.height <= reg.bounds.height * 1.45
+                    )
+                    for reg, exp_box in zip(ocr_regions, expanded_ocr)
+                )
+                if is_text_artifact:
+                    continue
+
+            ocr_inside = _count_ocr_centers_inside(el.bounds, ocr_regions)
+            if el.kind == "CHART" and (
+                ocr_inside >= _CHART_MAX_OCR_LABELS
+                or _has_dominant_ocr_label(el.bounds, ocr_regions)
             ):
-                continue
-            if (
-                el.kind in ("IMAGE", "CHART")
-                and _count_ocr_centers_inside(el.bounds, ocr_regions)
-                >= _TEXT_HEAVY_IMAGE_OCR_THRESHOLD
+                reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
+            elif (
+                el.kind == "IMAGE"
+                and ocr_inside >= _TEXT_HEAVY_IMAGE_OCR_THRESHOLD
             ):
                 reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
             else:
                 reconciled_detected.append(el)
+
+        # Drop stray non-text curve/area fragments sitting inside a verified CHART
+        # (e.g. 3px horizontal curve slices or shaded chart sub-rectangles), while
+        # preserving real chart tooltips that strictly enclose an OCR label.
+        chart_boxes = [el.bounds for el in reconciled_detected if el.kind == "CHART"]
+        if chart_boxes:
+            cleaned_detected: list[DetectedElement] = []
+            for el in reconciled_detected:
+                strictly_encloses_ocr = any(
+                    containment_ratio(reg.bounds, el.bounds) >= 0.85
+                    for reg in ocr_regions
+                )
+                if (
+                    el.kind in ("CONTAINER", "BUTTON")
+                    and not strictly_encloses_ocr
+                    and any(
+                        containment_ratio(el.bounds, cb) >= 0.80
+                        and el.bounds.area < cb.area * 0.35
+                        for cb in chart_boxes
+                    )
+                ):
+                    continue
+                cleaned_detected.append(el)
+            reconciled_detected = cleaned_detected
 
         ocr_elements = [
             DetectedElement(
@@ -180,7 +413,12 @@ class VisionPipeline:
                 )
                 continue
 
-            sampled = sample_region_colors(image, el.bounds)
+            is_circular = (
+                el.corner_radius is not None
+                and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
+                and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
+            )
+            sampled = sample_region_colors(image, el.bounds, is_circular=is_circular)
             stroke = el.stroke_hex or (
                 sampled.stroke_hex
                 if sampled.stroke_hex and sampled.stroke_hex != sampled.background_hex
@@ -194,13 +432,21 @@ class VisionPipeline:
             if el.kind == "ICON":
                 patch = _crop_patch(arr, el.bounds)
                 ext_bg_rgb = _sample_exterior_bg_rgb(arr, el.bounds, canvas_bg_rgb)
-                vec = vectorize_icon(patch, ext_bg_rgb)
-                if vec is not None:
-                    svg_markup, fg_hex = vec
-                    updates["svg_path"] = svg_markup
+                matched = match_lucide_icon(patch, ext_bg_rgb)
+                if matched is not None:
+                    updates["svg_path"] = matched.svg_markup
+                    updates["icon_name"] = matched.icon_name
                     updates["colors"] = sampled.model_copy(
-                        update={"foreground_hex": fg_hex}
+                        update={"foreground_hex": matched.foreground_hex}
                     )
+                else:
+                    vec = vectorize_icon(patch, ext_bg_rgb)
+                    if vec is not None:
+                        svg_markup, fg_hex = vec
+                        updates["svg_path"] = svg_markup
+                        updates["colors"] = sampled.model_copy(
+                            update={"foreground_hex": fg_hex}
+                        )
             elif el.kind == "CHART":
                 patch = _crop_patch(arr, el.bounds)
                 inner = (
@@ -214,7 +460,28 @@ class VisionPipeline:
                     int(round(med[1])),
                     int(round(med[2])),
                 )
-                chart_svg = vectorize_chart(patch, chart_bg_rgb)
+                # Mask any OCR text boxes intersecting this chart patch so text
+                # labels are not traced into the chart stroke.
+                local_ocr_masks: list[tuple[int, int, int, int]] = []
+                bx1 = int(round(el.bounds.x))
+                by1 = int(round(el.bounds.y))
+                for reg in ocr_regions:
+                    if compute_iou(el.bounds, reg.bounds) > 0.0 or (
+                        el.bounds.x < reg.bounds.x2
+                        and reg.bounds.x < el.bounds.x2
+                        and el.bounds.y < reg.bounds.y2
+                        and reg.bounds.y < el.bounds.y2
+                    ):
+                        pad_m = 3
+                        local_ocr_masks.append(
+                            (
+                                int(round(reg.bounds.x)) - bx1 - pad_m,
+                                int(round(reg.bounds.y)) - by1 - pad_m,
+                                int(round(reg.bounds.x2)) - bx1 + pad_m,
+                                int(round(reg.bounds.y2)) - by1 + pad_m,
+                            )
+                        )
+                chart_svg = vectorize_chart(patch, chart_bg_rgb, mask_boxes=local_ocr_masks)
                 if chart_svg is not None:
                     updates["svg_path"] = chart_svg
                 else:

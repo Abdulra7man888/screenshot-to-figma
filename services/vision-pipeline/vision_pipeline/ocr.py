@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from vision_pipeline.models import BoundingBox, OCRRegion
-from vision_pipeline.nms import compute_iou, containment_ratio
+from vision_pipeline.nms import compute_iou, containment_ratio, intersection_area
 
 # Brand/tech all-caps suffixes that should stay glued to a preceding lowercase word
 # (e.g. "PulseAI", "DesignUI", "GraphDB").
@@ -154,7 +154,7 @@ def _deduplicate_ocr_regions(
         return list(regions)
 
     def _quality_score(r: OCRRegion) -> float:
-        return r.confidence + min(0.08, len(r.text) * 0.005)
+        return r.confidence + min(0.20, len(r.text) * 0.008)
 
     ordered = sorted(
         regions,
@@ -176,7 +176,7 @@ def _deduplicate_ocr_regions(
             if compute_iou(candidate.bounds, existing.bounds) >= iou_threshold:
                 is_dup = True
                 break
-            # Also drop partial tile-edge fragments strictly contained inside a
+            # Drop partial tile-edge fragments strictly contained inside a
             # kept region whose text already subsumes the fragment.
             if (
                 containment_ratio(candidate.bounds, existing.bounds) >= 0.85
@@ -184,6 +184,19 @@ def _deduplicate_ocr_regions(
             ):
                 is_dup = True
                 break
+            # Drop conflicting overlapping tile reads on the same text line
+            # (e.g. "Swan" overlapping "Swap", or "Searchmetrics," inside
+            # "QSearch metrics, projects..").
+            inter = intersection_area(candidate.bounds, existing.bounds)
+            min_area = min(candidate.bounds.area, existing.bounds.area)
+            if min_area > 0.0 and (inter / min_area) >= 0.65:
+                y_ov = min(candidate.bounds.y2, existing.bounds.y2) - max(
+                    candidate.bounds.y, existing.bounds.y
+                )
+                min_h = min(candidate.bounds.height, existing.bounds.height)
+                if min_h > 0.0 and (y_ov / min_h) >= 0.60:
+                    is_dup = True
+                    break
         if not is_dup:
             kept.append(candidate)
 

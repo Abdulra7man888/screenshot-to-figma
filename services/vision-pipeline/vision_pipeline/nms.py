@@ -59,6 +59,10 @@ def class_aware_nms(
             suppressed = False
             for existing in selected:
                 iou = compute_iou(candidate.bounds, existing.bounds)
+                # Suppress nested/redundant inner CHART contours inside a wider CHART
+                if kind == "CHART" and containment_ratio(candidate.bounds, existing.bounds) >= 0.70:
+                    suppressed = True
+                    break
                 if iou >= iou_threshold:
                     # Preserve progress bar accent fills nested inside wider tracks
                     if candidate.bounds.height <= 16.0 and existing.bounds.height <= 16.0:
@@ -78,8 +82,45 @@ def class_aware_nms(
                 selected.append(candidate)
         kept.extend(selected)
 
-    kept.sort(key=lambda el: (el.bounds.y, el.bounds.x, -el.bounds.area, el.id))
-    return kept
+    # Cross-class cleanup for inner/outer Canny contour duplicates:
+    # - Drop BUTTON duplicates nested tightly inside an INPUT (e.g. 2-3px inset)
+    # - Drop CHART duplicates that coincide with an IMAGE (e.g. circular avatar)
+    # - Drop ICON duplicates that are just the inner border contour of a CONTAINER
+    #   (e.g. 149x149 ring contour inside a 157x157 circular icon button)
+    # - Drop phantom ICON/CONTAINER/BUTTON contours inside small cropped IMAGEs
+    #   (e.g. facial features detected inside portrait avatars or logo badges)
+    inputs = [el for el in kept if el.kind == "INPUT"]
+    images = [el for el in kept if el.kind == "IMAGE"]
+    small_images = [
+        img for img in images if img.bounds.width <= 300.0 and img.bounds.height <= 300.0
+    ]
+    containers = [el for el in kept if el.kind == "CONTAINER"]
+    final_kept: list[DetectedElement] = []
+    for el in kept:
+        if el.kind == "BUTTON" and any(
+            compute_iou(el.bounds, inp.bounds) >= 0.78 for inp in inputs
+        ):
+            continue
+        if el.kind == "CHART" and any(
+            compute_iou(el.bounds, img.bounds) >= 0.70
+            or containment_ratio(el.bounds, img.bounds) >= 0.80
+            for img in images
+        ):
+            continue
+        if el.kind == "ICON" and any(
+            compute_iou(el.bounds, cont.bounds) >= 0.78 for cont in containers
+        ):
+            continue
+        if el.kind in ("ICON", "CONTAINER", "BUTTON") and any(
+            containment_ratio(el.bounds, img.bounds) >= 0.75
+            and el.bounds.area < img.bounds.area
+            for img in small_images
+        ):
+            continue
+        final_kept.append(el)
+
+    final_kept.sort(key=lambda el: (el.bounds.y, el.bounds.x, -el.bounds.area, el.id))
+    return final_kept
 
 
 _LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE", "CHART"})

@@ -12,6 +12,9 @@ interface MockNode {
   width: number;
   height: number;
   layoutMode?: string;
+  primaryAxisSizingMode?: string;
+  counterAxisSizingMode?: string;
+  clipsContent?: boolean;
   textAutoResize?: string;
   characters?: string;
   fontSize?: number;
@@ -200,11 +203,42 @@ describe("renderer fidelity behavior", () => {
 
     expect(cardNode).toBeDefined();
     expect(titleNode).toBeDefined();
-    // Card is child of root (0, 0)
     expect(cardNode?.x).toBe(24);
     expect(cardNode?.y).toBe(120);
-    // Title is child of card (24, 120) -> relative (40 - 24, 136 - 120) = (16, 16)
     expect(titleNode?.x).toBe(16);
     expect(titleNode?.y).toBe(16);
+  });
+
+  it("locks FIXED sizing modes before resize so SPACE_BETWEEN frames do not collapse", async () => {
+    const { mockFigma, createdNodes } = createMockFigma();
+    vi.stubGlobal("figma", mockFigma);
+
+    const doc: DesignDocument = {
+      version: "1.0",
+      canvas: { width: 1200, height: 80, backgroundColor: "#FFFFFF" },
+      assets: {},
+      root: {
+        id: "root",
+        name: "Header",
+        type: "FRAME",
+        bounds: { x: 0, y: 0, width: 1200, height: 80 },
+        visible: true,
+        opacity: 1,
+        layoutMode: "HORIZONTAL",
+        primaryAxisAlignItems: "SPACE_BETWEEN",
+        counterAxisAlignItems: "CENTER",
+        itemSpacing: 0,
+        children: [],
+      },
+    };
+
+    await renderDesignDocument({ ir: doc, images: {} }, () => {});
+
+    const header = createdNodes[0];
+    expect(header.layoutMode).toBe("HORIZONTAL");
+    expect(header.primaryAxisSizingMode).toBe("FIXED");
+    expect(header.counterAxisSizingMode).toBe("FIXED");
+    expect(header.resize).toHaveBeenCalledWith(1200, 80);
+    expect(header.clipsContent).toBe(true);
   });
 });

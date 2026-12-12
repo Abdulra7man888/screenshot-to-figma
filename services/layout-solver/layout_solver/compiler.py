@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from statistics import median
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -51,6 +52,44 @@ def compute_auto_layout_coverage(document: dict[str, Any]) -> tuple[float, int, 
         return 100.0, 0, 0
     coverage = round((auto_layout / multi_child) * 100.0, 2)
     return coverage, multi_child, auto_layout
+
+
+def _normalize_sibling_row_font_sizes(children: list[dict[str, Any]]) -> None:
+    """
+    Snap horizontally aligned sibling TEXT labels (e.g. table headers, tab-bar
+    labels, action labels, chart x-axis ticks) to a consistent median fontSize
+    so minor OCR polygon height jitter does not produce jagged sibling sizes.
+    """
+    text_nodes = [c for c in children if c.get("type") == "TEXT" and c.get("bounds")]
+    if len(text_nodes) < 3:
+        return
+
+    rows: list[list[dict[str, Any]]] = []
+    for node in sorted(text_nodes, key=lambda n: float(n["bounds"]["y"])):
+        b = node["bounds"]
+        cy = float(b["y"]) + float(b["height"]) / 2.0
+        bh = max(1.0, float(b["height"]))
+        placed = False
+        for row in rows:
+            ref_b = row[0]["bounds"]
+            ref_cy = float(ref_b["y"]) + float(ref_b["height"]) / 2.0
+            ref_h = max(1.0, float(ref_b["height"]))
+            if abs(cy - ref_cy) <= max(bh, ref_h) * 0.55:
+                row.append(node)
+                placed = True
+                break
+        if not placed:
+            rows.append([node])
+
+    for row in rows:
+        if len(row) < 3:
+            continue
+        sizes = [float(n.get("fontSize", 14.0)) for n in row]
+        min_s, max_s = min(sizes), max(sizes)
+        if min_s > 0 and (max_s / min_s) <= 1.5:
+            snapped = round(float(median(sizes)) * 2.0) / 2.0
+            for n in row:
+                n["fontSize"] = snapped
 
 
 class IRCompiler:
@@ -216,6 +255,9 @@ class IRCompiler:
                 bg_hex = node.element.colors.background_hex
                 fills.append({"type": "SOLID", "color": bg_hex})
 
+            compiled_children = [compile_node(child) for child in node.children]
+            _normalize_sibling_row_font_sizes(compiled_children)
+
             frame_dict: dict[str, Any] = {
                 "id": node.id,
                 "name": name,
@@ -225,7 +267,7 @@ class IRCompiler:
                 "opacity": 1.0,
                 "layoutMode": layout.layout_mode if layout else "NONE",
                 "fills": fills,
-                "children": [compile_node(child) for child in node.children],
+                "children": compiled_children,
             }
 
             if not is_root and node.element:

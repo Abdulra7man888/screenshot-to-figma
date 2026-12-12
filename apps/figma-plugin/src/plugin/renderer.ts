@@ -282,13 +282,22 @@ function createFrameNode(
 ): FrameNode {
   const frame = figma.createFrame();
   applyCommonGeometry(frame, node);
-  frame.resize(
-    Math.max(1, node.bounds.width || (isRoot ? doc.canvas.width : 1)),
-    Math.max(1, node.bounds.height || (isRoot ? doc.canvas.height : 1))
+
+  const targetWidth = Math.max(
+    1,
+    node.bounds.width || (isRoot ? doc.canvas.width : 1)
+  );
+  const targetHeight = Math.max(
+    1,
+    node.bounds.height || (isRoot ? doc.canvas.height : 1)
   );
 
+  // Set layoutMode BEFORE resize() and lock both axes to FIXED so Figma does
+  // not collapse SPACE_BETWEEN headers or auto-layout cards down to HUG.
   frame.layoutMode = node.layoutMode;
   if (node.layoutMode !== "NONE") {
+    frame.primaryAxisSizingMode = "FIXED";
+    frame.counterAxisSizingMode = "FIXED";
     if (node.primaryAxisAlignItems) {
       frame.primaryAxisAlignItems = node.primaryAxisAlignItems;
     }
@@ -312,10 +321,10 @@ function createFrameNode(
     }
   }
 
+  frame.resize(targetWidth, targetHeight);
+
   applyCornerRadius(frame, node.cornerRadius);
-  if (node.clipsContent !== undefined) {
-    frame.clipsContent = node.clipsContent;
-  }
+  frame.clipsContent = node.clipsContent ?? isRoot;
 
   if (node.fills && node.fills.length > 0) {
     frame.fills = convertFills(node.fills, images, imageHashCache);
