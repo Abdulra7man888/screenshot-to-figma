@@ -17,22 +17,203 @@ class ElementDetector(ABC):
         """Detect UI elements in the given PIL RGB image."""
 
 
-def _is_high_variance_visual(patch: np.ndarray) -> bool:
+def _estimate_dpi_scale(img_w: int, img_h: int) -> float:
     """
-    Detect charts, avatars, and photos by checking interior color variance and
-    edge density. Solid cards/buttons have low interior variance.
+    Estimate logical pixel scale factor (1.0 for standard desktop screenshots,
+    ~2.0-3.5 for high-DPI mobile screenshots like 1170x2532 or 1376x2981).
+    """
+    if img_h > img_w * 1.4 and img_w >= 700:
+        return max(1.0, min(4.0, img_w / 430.0))
+    if img_w >= 2400 and img_h >= 1400:
+        return max(1.0, min(3.0, img_w / 1440.0))
+    return 1.0
+
+
+def _rgb_secondary_color_std(pixels: np.ndarray) -> float:
+    """
+    Measure color spread perpendicular to the primary RGB axis (2nd singular value).
+    Monochrome anti-aliased icons (even with soft glows) lie near a 1D line in
+    RGB space (~0-6), whereas multi-color photos/avatars have strong 2D/3D spread.
+    """
+    if pixels.shape[0] < 9:
+        return 0.0
+    centered = pixels - np.mean(pixels, axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(float(pixels.shape[0]), 1.0)
+    eigvals = np.linalg.eigvalsh(cov)
+    # eigvalsh returns ascending eigenvalues [smallest, middle, largest]
+    return float(np.sqrt(max(0.0, float(eigvals[1]))))
+
+
+def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
+    """
+    Detect real photos and avatars by checking interior color variance, edge
+    density, multi-color richness (distinct quantized RGB buckets), and 2D RGB
+    color spread so flat/2-color UI cards, monochrome icons, and line charts
+    are excluded.
     """
     h, w, _ = patch.shape
-    if h < 48 or w < 48:
+    min_dim = max(20, int(round(20 * dpi_scale)))
+    if h < min_dim or w < min_dim:
         return False
-    inner = patch[4:-4, 4:-4, :].astype(np.float32)
-    if inner.size == 0:
+    # Reject ultra-wide/tall strips (e.g. 1144x40 table rows or navbars) that
+    # contain mixed colored badges/avatars/bars but are never real photos.
+    aspect = w / max(float(h), 1.0)
+    if aspect > 4.5 or aspect < 0.22:
         return False
-    color_std = float(np.mean(np.std(inner.reshape(-1, 3), axis=0)))
+    pad = 2 if min(h, w) < 40 else 4
+    inner = patch[pad:-pad, pad:-pad, :].astype(np.float32)
+    if inner.size == 0 or inner.shape[0] < 6 or inner.shape[1] < 6:
+        return False
+    flat = inner.reshape(-1, 3)
+    color_std = float(np.mean(np.std(flat, axis=0)))
     dx = np.max(np.abs(np.diff(inner, axis=1)), axis=2)
     dy = np.max(np.abs(np.diff(inner, axis=0)), axis=2)
-    edge_density = float(np.mean(dx > 20.0) + np.mean(dy > 20.0)) / 2.0
-    return color_std >= 38.0 and edge_density >= 0.08
+    edge_density = float(np.mean(dx > 18.0) + np.mean(dy > 18.0)) / 2.0
+
+    quantized = (flat // 16).astype(np.int32)
+    packed = quantized[:, 0] * 256 + quantized[:, 1] * 16 + quantized[:, 2]
+    unique_buckets = int(np.unique(packed).size)
+    sec_std = _rgb_secondary_color_std(flat)
+
+    # Small square avatars (20-48 logical px) have fewer pixels so use slightly
+    # softer bucket thresholds while requiring genuine multi-hue (non-1D) color.
+    logical_max = max(h, w) / max(dpi_scale, 1.0)
+    if logical_max <= 56.0:
+        aspect = w / max(float(h), 1.0)
+        if not (0.75 <= aspect <= 1.35):
+            return False
+        return (
+            color_std >= 24.0
+            and edge_density >= 0.08
+            and unique_buckets >= 16
+            and sec_std >= 11.0
+        )
+
+    return (
+        color_std >= 38.0
+        and edge_density >= 0.08
+        and unique_buckets >= 24
+        and sec_std >= 12.0
+    )
+
+
+def _is_circular_avatar(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> bool:
+    """
+    Detect circular avatars: square-ish IMAGE boxes whose 4 corners all match
+    the surrounding exterior background while differing from the interior center.
+    """
+    if w < 24 or h < 24:
+        return False
+    aspect = w / max(float(h), 1.0)
+    if not (0.8 <= aspect <= 1.25):
+        return False
+
+    img_h, img_w = arr.shape[:2]
+    corners = np.array(
+        [
+            arr[y, x],
+            arr[y, min(img_w - 1, x + w - 1)],
+            arr[min(img_h - 1, y + h - 1), x],
+            arr[min(img_h - 1, y + h - 1), min(img_w - 1, x + w - 1)],
+        ],
+        dtype=np.float32,
+    )
+    corner_med = np.median(corners, axis=0)
+    if float(np.max(np.linalg.norm(corners - corner_med, axis=1))) > 18.0:
+        return False
+
+    # If exterior pixels exist just outside the box, verify corners match exterior
+    ext_samples: list[np.ndarray] = []
+    if x > 0:
+        ext_samples.append(arr[y, x - 1].astype(np.float32))
+    if y > 0:
+        ext_samples.append(arr[y - 1, x].astype(np.float32))
+    if x + w < img_w:
+        ext_samples.append(arr[y, x + w].astype(np.float32))
+    if y + h < img_h:
+        ext_samples.append(arr[y + h, x].astype(np.float32))
+    if ext_samples:
+        ext_med = np.median(np.stack(ext_samples, axis=0), axis=0)
+        if float(np.linalg.norm(corner_med - ext_med)) > 20.0:
+            return False
+
+    center_px = arr[y + h // 2, x + w // 2].astype(np.float32)
+    return float(np.linalg.norm(center_px - corner_med)) >= 20.0
+
+
+def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
+    """
+    Detect dark-mode or light-mode line/area charts and compact sparklines whose
+    interior is mostly uniform background with a foreground/accent curve
+    spanning horizontally with non-trivial vertical variation.
+    """
+    h, w, _ = patch.shape
+    min_w_full = int(round(100 * dpi_scale))
+    min_h_full = int(round(50 * dpi_scale))
+    min_w_spark = int(round(55 * dpi_scale))
+    min_h_spark = int(round(22 * dpi_scale))
+    if w < min_w_spark or h < min_h_spark:
+        return False
+    is_compact_spark = w < min_w_full or h < min_h_full
+    # Reject square-ish circular buttons, avatars, and token icons (aspect ~1.0)
+    aspect = w / max(float(h), 1.0)
+    if aspect < (1.5 if is_compact_spark else 1.25):
+        return False
+    pad = 3 if is_compact_spark else 6
+    inner = patch[pad:-pad, pad:-pad, :].astype(np.float32)
+    inner_h, inner_w, _ = inner.shape
+    if inner_h < 12 or inner_w < 32:
+        return False
+
+    # Background baseline via per-channel median of the interior
+    bg_median = np.median(inner.reshape(-1, 3), axis=0)
+    dist = np.max(np.abs(inner - bg_median), axis=2)
+    chroma = np.max(inner, axis=2) - np.min(inner, axis=2)
+
+    if is_compact_spark:
+        # Compact sparklines (e.g. 199x82 inside dark/light holding rows) must
+        # have a colorful accent curve and no solid contrasting button border.
+        active = (dist >= 16.0) & (chroma >= 24.0)
+        border = np.concatenate(
+            [
+                patch[:2, :, :].reshape(-1, 3),
+                patch[-2:, :, :].reshape(-1, 3),
+                patch[:, :2, :].reshape(-1, 3),
+                patch[:, -2:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        ).astype(np.float32)
+        if float(np.linalg.norm(np.median(border, axis=0) - bg_median)) >= 22.0:
+            return False
+    else:
+        # Require pixels to depart from the background median so tinted solid dark
+        # cards (e.g. #0F172A with chroma ~27) do not self-trigger as foreground.
+        active = (dist >= 22.0) | ((dist >= 10.0) & (chroma >= 24.0))
+
+    ratio = float(np.mean(active))
+    if not (0.015 <= ratio <= 0.55):
+        return False
+
+    # Horizontal span: active foreground pixels appear across >= 35% of columns
+    col_coverage = float(np.mean(np.any(active, axis=0)))
+    if col_coverage < 0.35:
+        return False
+
+    # Vertical variation: std of active pixel y-coordinates >= height * 0.08
+    ys, _ = np.nonzero(active)
+    if ys.size < 16:
+        return False
+    y_std = float(np.std(ys.astype(np.float32)))
+    if y_std < float(h) * 0.08:
+        return False
+
+    return True
 
 
 def _estimate_corner_radius(
@@ -41,24 +222,34 @@ def _estimate_corner_radius(
     y: int,
     w: int,
     h: int,
+    dpi_scale: float = 1.0,
 ) -> float:
     """
     Estimate approximate corner radius by inspecting how far along the top-left
     diagonal pixels match the exterior corner pixel instead of the interior fill.
+    Supports full circles and full pill radii at any DPI scale.
     """
     if w < 16 or h < 16:
         return 0.0
-    max_r = min(24, w // 4, h // 4)
-    corner_px = arr[y, x].astype(np.float32)
-    inner_px = arr[y + max_r, x + max_r].astype(np.float32)
-    if float(np.linalg.norm(corner_px - inner_px)) < 12.0:
+    half_min = min(w, h) // 2
+    max_r = min(max(28, int(round(36 * dpi_scale))), half_min)
+    if max_r < 2:
         return 0.0
+
+    corner_px = arr[y, x].astype(np.float32)
+    # Sample interior reference safely inside the corner arc
+    sample_d = min(half_min, max(4, min(max_r, w // 3, h // 3)))
+    inner_px = arr[y + sample_d, x + sample_d].astype(np.float32)
+    diff_inner = float(np.linalg.norm(corner_px - inner_px))
+    if diff_inner < 4.5:
+        return 0.0
+    step_thresh = min(11.0, max(3.5, diff_inner * 0.45))
 
     # Walk diagonal from (x, y) inward until pixel departs from exterior corner color
     diag_steps = 0
-    for d in range(1, max_r):
+    for d in range(1, half_min):
         px = arr[y + d, x + d].astype(np.float32)
-        if float(np.linalg.norm(px - corner_px)) < 12.0:
+        if float(np.linalg.norm(px - corner_px)) < step_thresh:
             diag_steps += 1
         else:
             break
@@ -67,6 +258,9 @@ def _estimate_corner_radius(
         return 0.0
     # For a circle of radius r, diagonal distance from corner to arc is r * (1 - 1/sqrt(2)) ≈ 0.293 * r
     estimated = diag_steps / 0.293
+    # Snap near-full circles and full pills cleanly to half their short edge
+    if estimated >= float(half_min) * 0.72:
+        return float(round(min(w, h) / 2.0, 2))
     return float(min(max_r, round(estimated / 2.0) * 2.0))
 
 
@@ -75,17 +269,393 @@ def _classify_box(
     height: float,
     canvas_area: float,
     patch: np.ndarray,
+    dpi_scale: float = 1.0,
 ) -> ElementKind:
     area = width * height
     aspect = width / max(height, 1.0)
+    icon_max = 48.0 * dpi_scale
+    btn_min_h = 24.0 * dpi_scale
+    btn_max_h = 64.0 * dpi_scale
 
-    if width <= 48 and height <= 48 and 0.6 <= aspect <= 1.65:
-        return "ICON"
-    if 24 <= height <= 64 and aspect >= 1.8 and area < canvas_area * 0.25:
-        return "BUTTON"
-    if _is_high_variance_visual(patch) and area < canvas_area * 0.6:
+    # Detect portrait avatars / rich photos BEFORE forcing <= 48px boxes to ICON
+    if _is_high_variance_visual(patch, dpi_scale=dpi_scale) and area < canvas_area * 0.6:
         return "IMAGE"
+    if width <= icon_max and height <= icon_max and (
+        (0.6 <= aspect <= 1.65)
+        or (width <= 28.0 * dpi_scale and 0.45 <= aspect <= 2.15)
+    ):
+        return "ICON"
+    if (
+        area < canvas_area * 0.6
+        and width >= 55.0 * dpi_scale
+        and height >= 22.0 * dpi_scale
+        and _is_chart_region(patch, dpi_scale=dpi_scale)
+    ):
+        return "CHART"
+    if btn_min_h <= height <= btn_max_h and aspect >= 1.6 and area < canvas_area * 0.25:
+        return "BUTTON"
     return "CONTAINER"
+
+
+def _is_bordered_input(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    dpi_scale: float = 1.0,
+) -> bool:
+    """
+    Detect bordered input fields / search bars (28 <= h <= 56 logical px, aspect >= 2.5)
+    with a distinct 1-2px perimeter border and an interior fill close to the
+    surrounding surface (distinguishing inputs from solid high-contrast CTA buttons).
+    """
+    img_h, img_w = arr.shape[:2]
+    if not (int(round(28 * dpi_scale)) <= h <= int(round(56 * dpi_scale))):
+        return False
+    if w / max(float(h), 1.0) < 2.5:
+        return False
+    if w > int(img_w * 0.78):
+        return False
+    if w < 10 or h < 10:
+        return False
+
+    patch = arr[y : y + h, x : x + w].astype(np.float32)
+    inner = patch[3:-3, 3:-3]
+    if inner.size == 0:
+        return False
+
+    inner_flat = inner.reshape(-1, 3)
+    inner_med = np.median(inner_flat, axis=0)
+    # Interior must be mostly uniform fill (allowing placeholder text/icon)
+    inner_uniform = float(
+        np.mean(np.linalg.norm(inner_flat - inner_med, axis=1) <= 22.0)
+    )
+    if inner_uniform < 0.60:
+        return False
+
+    # Outer 2px border must contrast against the interior fill
+    b = 2
+    border = np.concatenate(
+        [
+            patch[:b, :, :].reshape(-1, 3),
+            patch[-b:, :, :].reshape(-1, 3),
+            patch[:, :b, :].reshape(-1, 3),
+            patch[:, -b:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    border_distinct = float(
+        np.mean(np.linalg.norm(border - inner_med, axis=1) >= 12.0)
+    )
+    if border_distinct < 0.45:
+        return False
+
+    # Interior fill should be close to the surrounding card/canvas background
+    # (unlike a bold solid CTA button)
+    ext_parts: list[np.ndarray] = []
+    if y >= 2:
+        ext_parts.append(arr[y - 2 : y, x : x + w].reshape(-1, 3))
+    if y + h + 2 <= img_h:
+        ext_parts.append(arr[y + h : y + h + 2, x : x + w].reshape(-1, 3))
+    if x >= 2:
+        ext_parts.append(arr[y : y + h, x - 2 : x].reshape(-1, 3))
+    if x + w + 2 <= img_w:
+        ext_parts.append(arr[y : y + h, x + w : x + w + 2].reshape(-1, 3))
+    non_empty = [p for p in ext_parts if p.size > 0]
+    if non_empty:
+        ext_med = np.median(
+            np.concatenate(non_empty, axis=0).astype(np.float32), axis=0
+        )
+        if float(np.linalg.norm(inner_med - ext_med)) > 48.0:
+            return False
+
+    return True
+
+
+def _extract_divider_lines(arr: np.ndarray) -> list[DetectedElement]:
+    """
+    Detect thin 1px-3px horizontal (width >= 60) and vertical (height >= 60)
+    divider lines using directional morphological opening on subtle luminance/RGB
+    gradients, capturing table row separators, header borders, and sidebar dividers.
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    h, w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    dividers: list[DetectedElement] = []
+    idx = 0
+
+    # Horizontal divider lines: thin 1-3px stripe contrasting with both above & below
+    if h >= 8 and w >= 60:
+        h_mask = np.zeros((h, w), dtype=np.uint8)
+        diff_up2 = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2) >= 8.0
+        diff_dn2 = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2) >= 8.0
+        h_mask[2:-2, :] = np.where(diff_up2 & diff_dn2, 255, 0).astype(np.uint8)
+
+        h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
+        h_opened = cv2.morphologyEx(h_mask, cv2.MORPH_OPEN, h_kernel)
+        # Bridge 1-3px crossings where a vertical divider intersects a horizontal divider
+        h_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
+        h_joined = cv2.morphologyEx(h_opened, cv2.MORPH_CLOSE, h_bridge)
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(h_joined)
+        for label in range(1, num_labels):
+            lx = int(stats[label, cv2.CC_STAT_LEFT])
+            ly = int(stats[label, cv2.CC_STAT_TOP])
+            lw = int(stats[label, cv2.CC_STAT_WIDTH])
+            lh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            if 1 <= lh <= 3 and lw >= 60:
+                dividers.append(
+                    DetectedElement(
+                        id=f"div-{idx}",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(lx),
+                            y=float(ly),
+                            width=float(lw),
+                            height=float(lh),
+                        ),
+                        confidence=0.82,
+                        corner_radius=None,
+                    )
+                )
+                idx += 1
+
+    # Vertical divider lines: thin 1-3px stripe contrasting with both left & right
+    if w >= 8 and h >= 60:
+        v_mask = np.zeros((h, w), dtype=np.uint8)
+        diff_l2 = np.max(np.abs(farr[:, 2:-2] - farr[:, :-4]), axis=2) >= 8.0
+        diff_r2 = np.max(np.abs(farr[:, 2:-2] - farr[:, 4:]), axis=2) >= 8.0
+        v_mask[:, 2:-2] = np.where(diff_l2 & diff_r2, 255, 0).astype(np.uint8)
+
+        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
+        v_opened = cv2.morphologyEx(v_mask, cv2.MORPH_OPEN, v_kernel)
+        # Bridge 1-3px crossings where a horizontal divider intersects a vertical divider
+        v_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
+        v_joined = cv2.morphologyEx(v_opened, cv2.MORPH_CLOSE, v_bridge)
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(v_joined)
+        for label in range(1, num_labels):
+            lx = int(stats[label, cv2.CC_STAT_LEFT])
+            ly = int(stats[label, cv2.CC_STAT_TOP])
+            lw = int(stats[label, cv2.CC_STAT_WIDTH])
+            lh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            if 1 <= lw <= 3 and lh >= 60:
+                dividers.append(
+                    DetectedElement(
+                        id=f"div-{idx}",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(lx),
+                            y=float(ly),
+                            width=float(lw),
+                            height=float(lh),
+                        ),
+                        confidence=0.82,
+                        corner_radius=None,
+                    )
+                )
+                idx += 1
+
+    return dividers
+
+
+def _sample_exterior_ring_median(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> Optional[np.ndarray]:
+    img_h, img_w = arr.shape[:2]
+    parts: list[np.ndarray] = []
+    if y >= 2:
+        parts.append(arr[y - 2 : y, x : x + w].reshape(-1, 3))
+    if y + h + 2 <= img_h:
+        parts.append(arr[y + h : y + h + 2, x : x + w].reshape(-1, 3))
+    if x >= 2:
+        parts.append(arr[y : y + h, x - 2 : x].reshape(-1, 3))
+    if x + w + 2 <= img_w:
+        parts.append(arr[y : y + h, x + w : x + w + 2].reshape(-1, 3))
+    non_empty = [p for p in parts if p.size > 0]
+    if not non_empty:
+        return None
+    return np.median(np.concatenate(non_empty, axis=0).astype(np.float32), axis=0)
+
+
+def _extract_filled_primitives(
+    arr: np.ndarray,
+    canvas_bg_rgb: tuple[int, int, int],
+    dpi_scale: float = 1.0,
+) -> list[DetectedElement]:
+    """
+    Detect filled progress bars & neutral tracks, rounded status pills / badges
+    / primary buttons, and subtle bordered input fields / search bars using
+    DPI-scaled thresholds so retina mobile card borders are not fragmented into
+    fake progress bars.
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    h, w = arr.shape[:2]
+    canvas_area = float(w * h)
+    farr = arr.astype(np.float32)
+    bg_arr = np.array(canvas_bg_rgb, dtype=np.float32)
+
+    bar_min_h = max(4, int(round(4 * dpi_scale)))
+    bar_max_h = max(16, int(round(16 * dpi_scale)))
+    bar_min_w = max(24, int(round(24 * dpi_scale)))
+    bar_accent_min_w = max(14, int(round(14 * dpi_scale)))
+    pill_min_h = max(16, int(round(16 * dpi_scale)))
+    pill_max_h = max(44, int(round(44 * dpi_scale)))
+    pill_min_w = max(36, int(round(36 * dpi_scale)))
+    inp_min_h = max(28, int(round(28 * dpi_scale)))
+    inp_max_h = max(56, int(round(56 * dpi_scale)))
+
+    primitives: list[DetectedElement] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    idx = 0
+
+    def _add_primitive(
+        x: int,
+        y: int,
+        bw: int,
+        bh: int,
+        kind: ElementKind,
+        radius: Optional[float],
+        conf: float = 0.86,
+    ) -> None:
+        nonlocal idx
+        key = (x, y, bw, bh)
+        if key in seen:
+            return
+        seen.add(key)
+        primitives.append(
+            DetectedElement(
+                id=f"prim-{idx}",
+                kind=kind,
+                bounds=BoundingBox(
+                    x=float(x), y=float(y), width=float(bw), height=float(bh)
+                ),
+                confidence=conf,
+                corner_radius=radius,
+            )
+        )
+        idx += 1
+
+    # Pass 1: High-chroma accent mask (progress bar fills, colored pills, CTA buttons)
+    chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
+    dist_canvas = np.max(np.abs(farr - bg_arr), axis=2)
+    chroma_mask = np.where((chroma >= 24.0) & (dist_canvas >= 16.0), 255, 0).astype(
+        np.uint8
+    )
+
+    contours, _ = cv2.findContours(
+        chroma_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+    )
+    for contour in contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < bar_accent_min_w or bh < bar_min_h or (bw * bh) >= canvas_area * 0.25:
+            continue
+        aspect = bw / max(float(bh), 1.0)
+        area = float(cv2.contourArea(contour))
+        fill_ratio = area / max(float(bw * bh), 1.0)
+
+        # Progress bar accent fill (allow short 10% fills with aspect >= 1.5)
+        if bar_min_h <= bh <= bar_max_h and bw >= bar_accent_min_w and aspect >= 1.5 and fill_ratio >= 0.65:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is None or float(np.linalg.norm(med - ext_med)) >= 14.0:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 28.0)) >= 0.70:
+                    _add_primitive(
+                        x, y, bw, bh, "CONTAINER", round(bh / 2.0, 2), conf=0.88
+                    )
+            continue
+
+        # Colored status pill / badge / primary button
+        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2 and fill_ratio >= 0.68:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+                # Allow inner text strokes while ensuring a uniform pill surface
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.52:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
+                    radius = est_r if est_r > 0 else round(bh / 2.0, 2)
+                    _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.86)
+
+    # Pass 2: Low-threshold edge contours for neutral progress tracks, neutral pills,
+    # and subtle 1px-bordered input fields / search bars
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 10, 30)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    edge_contours, _ = cv2.findContours(
+        closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    for contour in edge_contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < bar_min_w or bh < bar_min_h or (bw * bh) >= canvas_area * 0.25:
+            continue
+        aspect = bw / max(float(bh), 1.0)
+
+        # Progress bar track (neutral gray or 2-tone track + fill bar)
+        if bar_min_h <= bh <= bar_max_h and bw >= bar_min_w and aspect >= 3.0:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None:
+                fg_ratio = float(
+                    np.mean(np.linalg.norm(patch - ext_med, axis=1) >= 10.0)
+                )
+                if fg_ratio >= 0.70:
+                    _add_primitive(
+                        x, y, bw, bh, "CONTAINER", round(bh / 2.0, 2), conf=0.84
+                    )
+            continue
+
+        # Subtle bordered input field / search bar
+        if inp_min_h <= bh <= inp_max_h and aspect >= 2.5 and _is_bordered_input(arr, x, y, bw, bh, dpi_scale=dpi_scale):
+            est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+            _add_primitive(
+                x, y, bw, bh, "INPUT", est_r if est_r > 0 else None, conf=0.87
+            )
+            continue
+
+        # Neutral filled status pill / badge (e.g. subtle gray badge on white/dark card)
+        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
+            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            med = np.median(patch, axis=0)
+            ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)) >= 0.55:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+                    radius = est_r if est_r > 0 else round(bh / 2.0, 2)
+                    _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.84)
+
+    return primitives
+
+
+def _divider_on_box_perimeter(
+    div_box: BoundingBox,
+    boxes: list[BoundingBox],
+    tol: float = 3.0,
+) -> bool:
+    """Return True if a candidate divider line lies flush on a detected box border."""
+    is_horiz = div_box.height <= 3.0
+    for box in boxes:
+        if box.width <= 3.0 or box.height <= 3.0:
+            continue
+        if is_horiz:
+            near_top = abs(div_box.y - box.y) <= tol
+            near_bot = abs(div_box.y2 - box.y2) <= tol
+            if (near_top or near_bot) and div_box.x >= box.x - tol and div_box.x2 <= box.x2 + tol:
+                return True
+        else:
+            near_left = abs(div_box.x - box.x) <= tol
+            near_right = abs(div_box.x2 - box.x2) <= tol
+            if (near_left or near_right) and div_box.y >= box.y - tol and div_box.y2 <= box.y2 + tol:
+                return True
+    return False
 
 
 def _extract_boxes_opencv(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -164,6 +734,206 @@ def _extract_boxes_numpy(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
     return boxes
 
 
+def _trim_canvas_bleed(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    canvas_bg_rgb: tuple[int, int, int],
+) -> tuple[int, int, int, int]:
+    """
+    If a wide card's contour accidentally bridged into a full-width horizontal
+    divider (e.g. AAPL card touching the bottom tab-bar border so x=0, w=img_w),
+    trim pure canvas-background side margins back to the real card edges.
+    """
+    img_h, img_w = arr.shape[:2]
+    if h < 40 or w < int(img_w * 0.85) or (x > 2 and x + w < img_w - 2):
+        return (x, y, w, h)
+
+    # Exclude top/bottom 8px strip where a full-width divider line may touch
+    row_top = min(y + h - 1, y + max(6, min(14, h // 6)))
+    row_bot = max(row_top + 1, y + h - max(8, min(18, h // 5)))
+    band = arr[row_top:row_bot, x : x + w].astype(np.float32)
+    if band.shape[0] < 12 or band.shape[1] < 80:
+        return (x, y, w, h)
+
+    bg = np.array(canvas_bg_rgb, dtype=np.float32)
+    col_bg_ratio = np.mean(np.linalg.norm(band - bg, axis=2) <= 12.0, axis=0)
+
+    left_trim = 0
+    while left_trim < w // 3 and col_bg_ratio[left_trim] >= 0.90:
+        left_trim += 1
+
+    right_trim = 0
+    while right_trim < w // 3 and col_bg_ratio[w - 1 - right_trim] >= 0.90:
+        right_trim += 1
+
+    if left_trim >= 12 or right_trim >= 12:
+        new_x = x + left_trim
+        new_w = w - left_trim - right_trim
+        if new_w >= 60:
+            return (new_x, y, new_w, h)
+    return (x, y, w, h)
+
+
+def _refine_card_bounds(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> tuple[int, int, int, int]:
+    """
+    Trim up to 3px of exterior background padding around a card/input contour
+    introduced by morphological closing so card sizes match screenshot edges.
+    """
+    img_h, img_w = arr.shape[:2]
+    if w < 44 or h < 28 or (w >= img_w - 2 and h >= img_h - 2):
+        return (x, y, w, h)
+
+    ext_med = _sample_exterior_ring_median(arr, x, y, w, h)
+    if ext_med is None:
+        return (x, y, w, h)
+
+    farr = arr.astype(np.float32)
+    x1, y1, x2, y2 = x, y, x + w, y + h
+    max_trim = 3
+
+    for _ in range(max_trim):
+        if y2 - y1 <= 24:
+            break
+        row = farr[y1, x1:x2]
+        if float(np.mean(np.linalg.norm(row - ext_med, axis=1) <= 8.0)) >= 0.88:
+            y1 += 1
+        else:
+            break
+    for _ in range(max_trim):
+        if y2 - y1 <= 24:
+            break
+        row = farr[y2 - 1, x1:x2]
+        if float(np.mean(np.linalg.norm(row - ext_med, axis=1) <= 8.0)) >= 0.88:
+            y2 -= 1
+        else:
+            break
+    for _ in range(max_trim):
+        if x2 - x1 <= 36:
+            break
+        col = farr[y1:y2, x1]
+        if float(np.mean(np.linalg.norm(col - ext_med, axis=1) <= 8.0)) >= 0.88:
+            x1 += 1
+        else:
+            break
+    for _ in range(max_trim):
+        if x2 - x1 <= 36:
+            break
+        col = farr[y1:y2, x2 - 1]
+        if float(np.mean(np.linalg.norm(col - ext_med, axis=1) <= 8.0)) >= 0.88:
+            x2 -= 1
+        else:
+            break
+
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _extract_grouped_micro_icons(
+    arr: np.ndarray,
+    dpi_scale: float,
+    existing_boxes: list[BoundingBox],
+) -> list[DetectedElement]:
+    """
+    Group closely spaced thin strokes (width/height < 16px individually, e.g.
+    3-bar Analytics icon, 4-bar status Signal icon, Contactless waves, small
+    dropdown chevrons) into unified ICON bounding boxes using local contrast
+    and compact morphological grouping.
+    """
+    import cv2  # type: ignore[import-not-found]
+
+    img_h, img_w = arr.shape[:2]
+    k_bg = max(15, int(round(17 * dpi_scale)) | 1)
+    bg_est = cv2.medianBlur(arr, min(k_bg, 51))
+    diff = np.linalg.norm(arr.astype(np.float32) - bg_est.astype(np.float32), axis=2)
+    fg = (diff >= 26.0).astype(np.uint8) * 255
+
+    # Keep only small individual stroke components (thin bars, arcs, dots)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg)
+    max_stroke_w = max(20, int(round(18 * dpi_scale)))
+    max_stroke_h = max(34, int(round(32 * dpi_scale)))
+    small_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    for lbl in range(1, num_labels):
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if 2 <= cw <= max_stroke_w and 2 <= ch <= max_stroke_h and area >= 4:
+            # Focus on components that were too small for standard min_width=16
+            if cw < 16 or ch < 16:
+                small_mask[labels == lbl] = 255
+
+    if int(np.count_nonzero(small_mask)) == 0:
+        return []
+
+    gap_x = max(9, int(round(8 * dpi_scale)) | 1)
+    gap_y = max(5, int(round(5 * dpi_scale)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_x, gap_y))
+    grouped = cv2.dilate(small_mask, kernel, iterations=1)
+
+    g_num, _, g_stats, _ = cv2.connectedComponentsWithStats(grouped)
+    min_icon = max(10, int(round(10 * dpi_scale)))
+    max_icon = max(38, int(round(38 * dpi_scale)))
+    pad_x = gap_x // 2
+    pad_y = gap_y // 2
+
+    micro_icons: list[DetectedElement] = []
+    idx = 0
+    for lbl in range(1, g_num):
+        gx = max(0, int(g_stats[lbl, cv2.CC_STAT_LEFT]) + pad_x - 1)
+        gy = max(0, int(g_stats[lbl, cv2.CC_STAT_TOP]) + pad_y - 1)
+        gw = max(1, int(g_stats[lbl, cv2.CC_STAT_WIDTH]) - 2 * pad_x + 2)
+        gh = max(1, int(g_stats[lbl, cv2.CC_STAT_HEIGHT]) - 2 * pad_y + 2)
+        if gx + gw > img_w:
+            gw = img_w - gx
+        if gy + gh > img_h:
+            gh = img_h - gy
+        if not (min_icon <= gw <= max_icon and min_icon <= gh <= max_icon):
+            continue
+        aspect = gw / max(float(gh), 1.0)
+        if not (0.5 <= aspect <= 2.0):
+            continue
+
+        # Must contain multiple stroke pixels (avoid random 1-dot noise)
+        sub_mask = small_mask[gy : gy + gh, gx : gx + gw]
+        if float(np.mean(sub_mask > 0)) < 0.08:
+            continue
+
+        cand = BoundingBox(x=float(gx), y=float(gy), width=float(gw), height=float(gh))
+        # Skip if already represented by an existing icon/small box
+        overlaps_existing = False
+        for eb in existing_boxes:
+            if eb.width > max_icon * 1.6 and eb.height > max_icon * 1.6:
+                continue
+            ix1, iy1 = max(cand.x, eb.x), max(cand.y, eb.y)
+            ix2, iy2 = min(cand.x2, eb.x2), min(cand.y2, eb.y2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if inter / max(min(cand.area, eb.area), 1.0) >= 0.40:
+                    overlaps_existing = True
+                    break
+        if overlaps_existing:
+            continue
+
+        micro_icons.append(
+            DetectedElement(
+                id=f"micon-{idx}",
+                kind="ICON",
+                bounds=cand,
+                confidence=0.82,
+            )
+        )
+        idx += 1
+
+    return micro_icons
+
+
 class OpenCVContourDetector(ElementDetector):
     """
     Deterministic UI contour detector that works offline/CPU-only and in CI.
@@ -185,6 +955,23 @@ class OpenCVContourDetector(ElementDetector):
         arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
         img_h, img_w, _ = arr.shape
         canvas_area = float(img_w * img_h)
+        dpi_scale = _estimate_dpi_scale(img_w, img_h)
+
+        border_pixels = np.concatenate(
+            [
+                arr[:3, :, :].reshape(-1, 3),
+                arr[-3:, :, :].reshape(-1, 3),
+                arr[:, :3, :].reshape(-1, 3),
+                arr[:, -3:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        bg_med = np.median(border_pixels.astype(np.float32), axis=0)
+        canvas_bg_rgb = (
+            int(round(bg_med[0])),
+            int(round(bg_med[1])),
+            int(round(bg_med[2])),
+        )
 
         try:
             raw_boxes = _extract_boxes_opencv(arr)
@@ -202,14 +989,24 @@ class OpenCVContourDetector(ElementDetector):
             if (w * h) / max(canvas_area, 1.0) >= self.max_canvas_coverage:
                 continue
 
+            x, y, w, h = _trim_canvas_bleed(arr, x, y, w, h, canvas_bg_rgb)
+            x, y, w, h = _refine_card_bounds(arr, x, y, w, h)
+            if w < self.min_width or h < self.min_height:
+                continue
+
             key = (x, y, w, h)
             if key in seen_boxes:
                 continue
             seen_boxes.add(key)
 
             patch = arr[y : y + h, x : x + w]
-            kind = _classify_box(float(w), float(h), canvas_area, patch)
-            radius = _estimate_corner_radius(arr, x, y, w, h)
+            kind = _classify_box(float(w), float(h), canvas_area, patch, dpi_scale=dpi_scale)
+            if kind == "BUTTON" and _is_bordered_input(arr, x, y, w, h, dpi_scale=dpi_scale):
+                kind = "INPUT"
+            if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
+                radius = float(min(w, h)) / 2.0
+            else:
+                radius = _estimate_corner_radius(arr, x, y, w, h, dpi_scale=dpi_scale)
 
             elements.append(
                 DetectedElement(
@@ -226,24 +1023,88 @@ class OpenCVContourDetector(ElementDetector):
                 )
             )
 
+        # Merge dedicated 1px divider lines, filled primitives (progress bars,
+        # status pills, bordered inputs), and grouped micro-icons when OpenCV is available.
+        try:
+            primitives = _extract_filled_primitives(arr, canvas_bg_rgb, dpi_scale=dpi_scale)
+            dividers = _extract_divider_lines(arr)
+            micro_icons = _extract_grouped_micro_icons(
+                arr, dpi_scale, [el.bounds for el in elements]
+            )
+        except ImportError:
+            primitives = []
+            dividers = []
+            micro_icons = []
+
+        # Avoid duplicating contour boxes that already match a primitive closely
+        existing_boxes = [el.bounds for el in elements]
+        for prim in primitives:
+            dup = False
+            for el in elements:
+                ix1 = max(prim.bounds.x, el.bounds.x)
+                iy1 = max(prim.bounds.y, el.bounds.y)
+                ix2 = min(prim.bounds.x2, el.bounds.x2)
+                iy2 = min(prim.bounds.y2, el.bounds.y2)
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    union = prim.bounds.area + el.bounds.area - inter
+                    if union > 0 and (inter / union) >= 0.75:
+                        # Prefer INPUT classification when a bordered input matched a BUTTON
+                        if prim.kind == "INPUT" and el.kind == "BUTTON":
+                            el.kind = "INPUT"
+                        dup = True
+                        break
+            if not dup:
+                elements.append(prim)
+                existing_boxes.append(prim.bounds)
+
+        for mi in micro_icons:
+            elements.append(mi)
+            existing_boxes.append(mi.bounds)
+
+        # Keep divider lines that are not redundant perimeter borders of detected boxes
+        for div in dividers:
+            if not _divider_on_box_perimeter(div.bounds, existing_boxes):
+                elements.append(div)
+
         return elements
 
 
 class OmniParserDetector(ElementDetector):
     """
-    Adapter ready to load YOLO/OmniParser weights when VISION_MODEL_PATH is set.
-    Optionally falls back to OpenCVContourDetector when model weights are absent.
+    CPU-fast YOLO/OmniParser UI element detector.
+    Supports lightweight pure-ONNX inference via `onnxruntime` (no PyTorch
+    required) when `VISION_MODEL_PATH` ends in `.onnx`, or `ultralytics.YOLO`
+    for `.pt` weights. Falls back to OpenCVContourDetector when absent.
     """
 
     def __init__(
         self,
         model_path: Optional[str] = None,
         fallback_to_opencv: bool = True,
+        conf_threshold: float = 0.25,
+        iou_threshold: float = 0.45,
+        merge_with_opencv: bool = True,
     ) -> None:
         self.model_path = model_path or os.environ.get("VISION_MODEL_PATH")
         self.fallback_to_opencv = fallback_to_opencv
+        self.conf_threshold = conf_threshold
+        self.iou_threshold = iou_threshold
+        self.merge_with_opencv = merge_with_opencv
         self._model = None
+        self._onnx_session = None
         self._fallback = OpenCVContourDetector()
+
+    def _load_onnx_session(self):
+        if self._onnx_session is not None:
+            return self._onnx_session
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        self._onnx_session = ort.InferenceSession(
+            self.model_path,
+            providers=["CPUExecutionProvider"],
+        )
+        return self._onnx_session
 
     def _load_model(self):
         if self._model is not None:
@@ -257,13 +1118,106 @@ class OmniParserDetector(ElementDetector):
         self._model = YOLO(self.model_path)
         return self._model
 
+    def _detect_onnx(self, image: Image.Image) -> list[DetectedElement]:
+        import cv2  # type: ignore[import-not-found]
+
+        session = self._load_onnx_session()
+        inp = session.get_inputs()[0]
+        inp_shape = inp.shape
+        net_h = int(inp_shape[2]) if isinstance(inp_shape[2], int) else 640
+        net_w = int(inp_shape[3]) if isinstance(inp_shape[3], int) else 640
+
+        arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        img_h, img_w = arr.shape[:2]
+        canvas_area = float(img_w * img_h)
+        dpi_scale = _estimate_dpi_scale(img_w, img_h)
+
+        # Letterbox resize preserving aspect ratio
+        scale = min(net_w / float(img_w), net_h / float(img_h))
+        rw = max(1, int(round(img_w * scale)))
+        rh = max(1, int(round(img_h * scale)))
+        resized = cv2.resize(arr, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        pad_x = (net_w - rw) // 2
+        pad_y = (net_h - rh) // 2
+        canvas = np.full((net_h, net_w, 3), 114, dtype=np.uint8)
+        canvas[pad_y : pad_y + rh, pad_x : pad_x + rw] = resized
+
+        blob = canvas.astype(np.float32) / 255.0
+        blob = np.transpose(blob, (2, 0, 1))[None, ...]
+
+        outputs = session.run(None, {inp.name: blob})
+        raw = np.asarray(outputs[0])
+        if raw.ndim == 3:
+            raw = raw[0]
+        # YOLOv8 ONNX exports (4+nc, N); transpose to (N, 4+nc) if needed
+        if raw.shape[0] < raw.shape[1] and raw.shape[0] <= 128:
+            raw = raw.T
+
+        boxes_xyxy: list[list[float]] = []
+        scores: list[float] = []
+        for row in raw:
+            if row.shape[0] < 5:
+                continue
+            cx, cy, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+            conf = float(np.max(row[4:]))
+            if conf < self.conf_threshold:
+                continue
+            x1 = max(0.0, min(float(img_w), (cx - bw / 2.0 - pad_x) / scale))
+            y1 = max(0.0, min(float(img_h), (cy - bh / 2.0 - pad_y) / scale))
+            x2 = max(0.0, min(float(img_w), (cx + bw / 2.0 - pad_x) / scale))
+            y2 = max(0.0, min(float(img_h), (cy + bh / 2.0 - pad_y) / scale))
+            if (x2 - x1) < 6.0 or (y2 - y1) < 6.0:
+                continue
+            boxes_xyxy.append([x1, y1, x2 - x1, y2 - y1])
+            scores.append(conf)
+
+        if not boxes_xyxy:
+            return []
+
+        keep_idxs = cv2.dnn.NMSBoxes(
+            boxes_xyxy, scores, self.conf_threshold, self.iou_threshold
+        )
+        elements: list[DetectedElement] = []
+        if len(keep_idxs) == 0:
+            return elements
+        for out_i, idx in enumerate(np.asarray(keep_idxs).reshape(-1).tolist()):
+            bx, by, bw, bh = boxes_xyxy[idx]
+            ix, iy = int(round(bx)), int(round(by))
+            iw, ih = max(1, int(round(bw))), max(1, int(round(bh)))
+            patch = arr[iy : min(img_h, iy + ih), ix : min(img_w, ix + iw)]
+            kind = _classify_box(float(iw), float(ih), canvas_area, patch, dpi_scale=dpi_scale)
+            if kind == "BUTTON" and _is_bordered_input(arr, ix, iy, iw, ih, dpi_scale=dpi_scale):
+                kind = "INPUT"
+            radius = (
+                float(min(iw, ih)) / 2.0
+                if (kind == "IMAGE" and _is_circular_avatar(arr, ix, iy, iw, ih))
+                else _estimate_corner_radius(arr, ix, iy, iw, ih, dpi_scale=dpi_scale)
+            )
+            elements.append(
+                DetectedElement(
+                    id=f"omni-{out_i}",
+                    kind=kind,
+                    bounds=BoundingBox(x=bx, y=by, width=bw, height=bh),
+                    confidence=min(1.0, max(0.0, scores[idx])),
+                    corner_radius=radius if radius > 0 else None,
+                )
+            )
+        return elements
+
     def detect(self, image: Image.Image) -> list[DetectedElement]:
-        if not self.model_path:
+        if not self.model_path or not os.path.exists(self.model_path):
             if self.fallback_to_opencv:
                 return self._fallback.detect(image)
             raise RuntimeError(
                 "VISION_MODEL_PATH is not configured for OmniParserDetector."
             )
+
+        if self.model_path.lower().endswith(".onnx"):
+            onnx_elements = self._detect_onnx(image)
+            if not self.merge_with_opencv:
+                return onnx_elements
+            cv_elements = self._fallback.detect(image)
+            return [*onnx_elements, *cv_elements]
 
         model = self._load_model()
         predictions = model.predict(image, verbose=False)

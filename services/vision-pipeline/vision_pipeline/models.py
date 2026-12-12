@@ -4,7 +4,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-ElementKind = Literal["CONTAINER", "BUTTON", "TEXT", "IMAGE", "ICON", "INPUT"]
+ElementKind = Literal[
+    "CONTAINER", "BUTTON", "TEXT", "IMAGE", "ICON", "INPUT", "CHART"
+]
 
 
 class BoundingBox(BaseModel):
@@ -48,6 +50,9 @@ class DetectedElement(BaseModel):
     colors: Optional[SampledColors] = None
     stroke_hex: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     corner_radius: Optional[float] = Field(default=None, ge=0.0)
+    svg_path: Optional[str] = None
+    icon_name: Optional[str] = None
+    font_weight_hint: Optional[int] = Field(default=None, ge=100, le=900)
     parent_id: Optional[str] = None
     children_ids: list[str] = Field(default_factory=list)
 

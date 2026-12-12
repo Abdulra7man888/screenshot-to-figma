@@ -36,7 +36,11 @@ def _rgb_to_hex(rgb: np.ndarray) -> str:
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
-def _sample_patch_border_hex(image: Image.Image, bounds: dict[str, float]) -> str:
+def _sample_patch_interior_hex(image: Image.Image, bounds: dict[str, float]) -> str:
+    """
+    Sample a frame's interior surface fill color without letting a 1-2px outer
+    border stroke or drop shadow pollute the fill.
+    """
     img_w, img_h = image.size
     x1 = max(0, min(img_w - 1, int(round(float(bounds.get("x", 0))))))
     y1 = max(0, min(img_h - 1, int(round(float(bounds.get("y", 0))))))
@@ -47,17 +51,28 @@ def _sample_patch_border_hex(image: Image.Image, bounds: dict[str, float]) -> st
 
     patch = np.asarray(image.crop((x1, y1, x2, y2)), dtype=np.float32)
     ph, pw, _ = patch.shape
-    b = max(1, min(2, ph // 2, pw // 2))
-    border = np.concatenate(
-        [
-            patch[:b, :, :].reshape(-1, 3),
-            patch[ph - b :, :, :].reshape(-1, 3),
-            patch[:, :b, :].reshape(-1, 3),
-            patch[:, pw - b :, :].reshape(-1, 3),
-        ],
-        axis=0,
-    )
-    return _rgb_to_hex(np.median(border, axis=0))
+    if ph >= 14 and pw >= 14:
+        inset = 4
+        inner = patch[inset:-inset, inset:-inset, :]
+        ih, iw, _ = inner.shape
+        b = max(1, min(2, ih // 2, iw // 2))
+        ring = np.concatenate(
+            [
+                inner[:b, :, :].reshape(-1, 3),
+                inner[ih - b :, :, :].reshape(-1, 3),
+                inner[:, :b, :].reshape(-1, 3),
+                inner[:, iw - b :, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        return _rgb_to_hex(np.median(ring, axis=0))
+
+    # For thin bars / dividers / small chips, sample the interior core rather than corners
+    if ph >= 4 and pw >= 4:
+        core = patch[1:-1, 1:-1, :].reshape(-1, 3)
+        return _rgb_to_hex(np.median(core, axis=0))
+
+    return _rgb_to_hex(np.median(patch.reshape(-1, 3), axis=0))
 
 
 def _repair_node_in_place(
@@ -78,10 +93,21 @@ def _repair_node_in_place(
         bounds["height"] = h
 
     ntype = node.get("type")
-    sampled_hex = _sample_patch_border_hex(original_img, bounds or {})
-
     if ntype == "FRAME":
-        node["fills"] = [{"type": "SOLID", "color": sampled_hex}]
+        # Only re-sample fill for non-circular frames that already have an
+        # explicit fill; circular frames use annular sampling in color_sampler.
+        cr = node.get("cornerRadius")
+        b_w = float((bounds or {}).get("width", 0.0))
+        b_h = float((bounds or {}).get("height", 0.0))
+        is_circular = (
+            isinstance(cr, (int, float))
+            and min(b_w, b_h) > 0
+            and float(cr) >= min(b_w, b_h) * 0.45
+            and 0.8 <= (b_w / max(b_h, 1.0)) <= 1.25
+        )
+        if node.get("fills") and not is_circular:
+            sampled_hex = _sample_patch_interior_hex(original_img, bounds or {})
+            node["fills"] = [{"type": "SOLID", "color": sampled_hex}]
         if node.get("itemSpacing") is not None and float(node["itemSpacing"]) < 0:
             node["itemSpacing"] = 0.0
         pad = node.get("padding")
@@ -89,12 +115,9 @@ def _repair_node_in_place(
             for side in ("top", "right", "bottom", "left"):
                 if pad.get(side) is not None and float(pad[side]) < 0:
                     pad[side] = 0.0
-    elif ntype == "VECTOR":
-        node["color"] = sampled_hex
-    elif ntype == "TEXT":
-        # Update color shorthand if no explicit fills override
-        if not node.get("fills"):
-            node["color"] = sampled_hex
+    # Never overwrite TEXT or VECTOR foreground ink colors with perimeter
+    # background pixels: PillowPreviewRenderer cannot match real font/SVG
+    # rasterization, so border-sampling TEXT/VECTOR turns them invisible.
 
 
 def _index_nodes(root: dict[str, Any]) -> dict[str, dict[str, Any]]:

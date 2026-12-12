@@ -1,5 +1,6 @@
 import {
   DesignDocumentSchema,
+  type Bounds,
   type CornerRadius,
   type DesignDocument,
   type Effect as IREffect,
@@ -281,13 +282,22 @@ function createFrameNode(
 ): FrameNode {
   const frame = figma.createFrame();
   applyCommonGeometry(frame, node);
-  frame.resize(
-    Math.max(1, node.bounds.width || (isRoot ? doc.canvas.width : 1)),
-    Math.max(1, node.bounds.height || (isRoot ? doc.canvas.height : 1))
+
+  const targetWidth = Math.max(
+    1,
+    node.bounds.width || (isRoot ? doc.canvas.width : 1)
+  );
+  const targetHeight = Math.max(
+    1,
+    node.bounds.height || (isRoot ? doc.canvas.height : 1)
   );
 
+  // Set layoutMode BEFORE resize() and lock both axes to FIXED so Figma does
+  // not collapse SPACE_BETWEEN headers or auto-layout cards down to HUG.
   frame.layoutMode = node.layoutMode;
   if (node.layoutMode !== "NONE") {
+    frame.primaryAxisSizingMode = "FIXED";
+    frame.counterAxisSizingMode = "FIXED";
     if (node.primaryAxisAlignItems) {
       frame.primaryAxisAlignItems = node.primaryAxisAlignItems;
     }
@@ -311,10 +321,10 @@ function createFrameNode(
     }
   }
 
+  frame.resize(targetWidth, targetHeight);
+
   applyCornerRadius(frame, node.cornerRadius);
-  if (node.clipsContent !== undefined) {
-    frame.clipsContent = node.clipsContent;
-  }
+  frame.clipsContent = node.clipsContent ?? isRoot;
 
   if (node.fills && node.fills.length > 0) {
     frame.fills = convertFills(node.fills, images, imageHashCache);
@@ -411,7 +421,13 @@ function createTextNode(
     text.effects = convertEffects(node.effects);
   }
 
-  if (node.bounds.width > 0 && node.bounds.height > 0) {
+  if (node.textAutoResize === "WIDTH_AND_HEIGHT") {
+    // Do not force fixed dimensions; let Figma hug the single-line text.
+  } else if (node.textAutoResize === "HEIGHT") {
+    if (node.bounds.width > 0) {
+      text.resize(node.bounds.width, text.height);
+    }
+  } else if (node.bounds.width > 0 && node.bounds.height > 0) {
     text.resize(node.bounds.width, node.bounds.height);
   }
 
@@ -568,6 +584,7 @@ export async function renderDesignDocument(
 
     const tasks = flattenTree(doc.root);
     const frameRegistry = new Map<string, FrameNode>();
+    const boundsRegistry = new Map<string, Bounds>();
     let rootFrame: FrameNode | null = null;
 
     await processInChunks(
@@ -587,6 +604,7 @@ export async function renderDesignDocument(
             imageHashCache
           );
           frameRegistry.set(task.node.id, frame);
+          boundsRegistry.set(task.node.id, task.node.bounds);
           if (task.isRoot) {
             rootFrame = frame;
           }
@@ -601,6 +619,15 @@ export async function renderDesignDocument(
 
         if (parentFrame) {
           parentFrame.appendChild(created);
+          if (parentFrame.layoutMode === "NONE") {
+            const parentBounds = task.parentId
+              ? boundsRegistry.get(task.parentId)
+              : undefined;
+            if (parentBounds && "x" in created && "y" in created) {
+              created.x = task.node.bounds.x - parentBounds.x;
+              created.y = task.node.bounds.y - parentBounds.y;
+            }
+          }
           applyChildLayoutProps(created, task.node, parentFrame);
         } else {
           figma.currentPage.appendChild(created);

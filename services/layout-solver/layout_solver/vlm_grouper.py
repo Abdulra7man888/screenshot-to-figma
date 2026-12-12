@@ -92,7 +92,10 @@ class HeuristicSemanticGrouper(SemanticGrouper):
                 )
             elif el.kind == "BUTTON":
                 bg = el.colors.background_hex if el.colors else "#2563EB"
-                role = "PrimaryButton" if _is_dark_hex(bg) else "SecondaryButton"
+                if w_ratio >= 0.45:
+                    role = "Row"
+                else:
+                    role = "PrimaryButton" if _is_dark_hex(bg) else "SecondaryButton"
                 annotations[el.id] = SemanticAnnotation(
                     element_id=el.id,
                     name=next_name(role, el.text),
@@ -117,13 +120,21 @@ class HeuristicSemanticGrouper(SemanticGrouper):
                     role=role,
                 )
             elif el.kind == "ICON":
-                icon_name = _infer_icon_name(el, ext.image_width, ext.image_height)
+                icon_name = el.icon_name or _infer_icon_name(
+                    el, ext.image_width, ext.image_height
+                )
                 annotations[el.id] = SemanticAnnotation(
                     element_id=el.id,
                     name=next_name("Icon", icon_name),
                     role="Icon",
                     icon_library="lucide",
                     icon_name=icon_name,
+                )
+            elif el.kind == "CHART":
+                annotations[el.id] = SemanticAnnotation(
+                    element_id=el.id,
+                    name=next_name("Chart"),
+                    role="Chart",
                 )
             else:  # TEXT
                 role = "Heading" if b.height >= 26 else "BodyText"

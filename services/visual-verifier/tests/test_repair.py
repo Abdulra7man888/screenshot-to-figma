@@ -101,3 +101,61 @@ def test_verify_and_repair_respects_zero_passes() -> None:
     assert result.improved is False
     assert result.repaired_node_ids == []
     assert result.ir_doc["root"]["children"][1]["fills"][0]["color"] == "#EF4444"
+
+
+def test_repair_preserves_text_ink_color_and_bordered_card_interior_fill() -> None:
+    # White card with 2px dark-gray border and dark text inside
+    img = Image.new("RGB", (320, 180), "#F8FAFC")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 300, 160], fill="#FFFFFF", outline="#CBD5E1", width=2)
+    draw.text((40, 50), "Revenue", fill="#0F172A")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+
+    ir_doc = {
+        "version": "1.0",
+        "canvas": {"width": 320, "height": 180, "backgroundColor": "#F8FAFC"},
+        "assets": {},
+        "root": {
+            "id": "root",
+            "name": "Root",
+            "type": "FRAME",
+            "bounds": {"x": 0, "y": 0, "width": 320, "height": 180},
+            "layoutMode": "NONE",
+            "fills": [{"type": "SOLID", "color": "#F8FAFC"}],
+            "children": [
+                {
+                    "id": "card",
+                    "name": "Card",
+                    "type": "FRAME",
+                    "bounds": {"x": 20, "y": 20, "width": 280, "height": 140},
+                    "layoutMode": "NONE",
+                    "fills": [{"type": "SOLID", "color": "#EF4444"}],
+                    "strokes": [{"color": "#CBD5E1", "weight": 2, "align": "INSIDE"}],
+                    "children": [
+                        {
+                            "id": "title",
+                            "name": "Revenue",
+                            "type": "TEXT",
+                            "bounds": {"x": 40, "y": 46, "width": 120, "height": 28},
+                            "characters": "Revenue",
+                            "fontFamily": "Inter",
+                            "fontWeight": 600,
+                            "fontSize": 20,
+                            "color": "#0F172A",
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+
+    verifier = VisualVerifier(renderer=PillowPreviewRenderer(), mismatch_threshold=0.05)
+    result = verifier.verify_and_repair(buf.getvalue(), ir_doc, max_passes=1)
+
+    card = result.ir_doc["root"]["children"][0]
+    title = card["children"][0]
+    # Card fill must be repaired to interior #FFFFFF, NOT the #CBD5E1 border
+    assert card["fills"][0]["color"] == "#FFFFFF"
+    # Text ink color must remain #0F172A, NEVER overwritten with #FFFFFF
+    assert title["color"] == "#0F172A"

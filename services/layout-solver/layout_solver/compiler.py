@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from statistics import median
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -53,6 +54,44 @@ def compute_auto_layout_coverage(document: dict[str, Any]) -> tuple[float, int, 
     return coverage, multi_child, auto_layout
 
 
+def _normalize_sibling_row_font_sizes(children: list[dict[str, Any]]) -> None:
+    """
+    Snap horizontally aligned sibling TEXT labels (e.g. table headers, tab-bar
+    labels, action labels, chart x-axis ticks) to a consistent median fontSize
+    so minor OCR polygon height jitter does not produce jagged sibling sizes.
+    """
+    text_nodes = [c for c in children if c.get("type") == "TEXT" and c.get("bounds")]
+    if len(text_nodes) < 3:
+        return
+
+    rows: list[list[dict[str, Any]]] = []
+    for node in sorted(text_nodes, key=lambda n: float(n["bounds"]["y"])):
+        b = node["bounds"]
+        cy = float(b["y"]) + float(b["height"]) / 2.0
+        bh = max(1.0, float(b["height"]))
+        placed = False
+        for row in rows:
+            ref_b = row[0]["bounds"]
+            ref_cy = float(ref_b["y"]) + float(ref_b["height"]) / 2.0
+            ref_h = max(1.0, float(ref_b["height"]))
+            if abs(cy - ref_cy) <= max(bh, ref_h) * 0.55:
+                row.append(node)
+                placed = True
+                break
+        if not placed:
+            rows.append([node])
+
+    for row in rows:
+        if len(row) < 3:
+            continue
+        sizes = [float(n.get("fontSize", 14.0)) for n in row]
+        min_s, max_s = min(sizes), max(sizes)
+        if min_s > 0 and (max_s / min_s) <= 1.5:
+            snapped = round(float(median(sizes)) * 2.0) / 2.0
+            for n in row:
+                n["fontSize"] = snapped
+
+
 class IRCompiler:
     """
     Compiles a VisionExtractionResult + SemanticMap into a valid IR v1
@@ -104,8 +143,30 @@ class IRCompiler:
 
             if node.kind == "TEXT":
                 el = node.element
-                font_size = round(max(10.0, min(72.0, node.bounds.height * 0.75)), 2)
-                font_weight = 700 if font_size >= 24 else (600 if font_size >= 18 else 400)
+                characters = el.text if el and el.text is not None else ""
+                height_based = node.bounds.height * 0.70
+                stripped = characters.strip()
+                if (
+                    "\n" not in characters
+                    and len(stripped) >= 3
+                    and node.bounds.width > 0
+                ):
+                    width_cap = node.bounds.width / max(len(stripped) * 0.52, 1.0)
+                    raw_font_size = min(height_based, width_cap)
+                else:
+                    raw_font_size = height_based
+                font_size = round(max(10.0, min(72.0, raw_font_size)), 2)
+                is_single_line = (
+                    "\n" not in characters
+                    and node.bounds.height <= font_size * 2.2
+                )
+                text_auto_resize = "WIDTH_AND_HEIGHT" if is_single_line else "HEIGHT"
+                if el and el.font_weight_hint is not None:
+                    font_weight = el.font_weight_hint
+                else:
+                    font_weight = (
+                        700 if font_size >= 24 else (600 if font_size >= 18 else 400)
+                    )
                 color = (
                     el.colors.foreground_hex
                     if el and el.colors
@@ -118,11 +179,12 @@ class IRCompiler:
                     "bounds": bounds,
                     "visible": True,
                     "opacity": 1.0,
-                    "characters": (el.text if el and el.text is not None else ""),
+                    "characters": characters,
                     "fontFamily": "Inter",
                     "fontWeight": font_weight,
                     "fontSize": font_size,
                     "lineHeight": {"unit": "AUTO"},
+                    "textAutoResize": text_auto_resize,
                     "color": color,
                 }
 
@@ -136,7 +198,7 @@ class IRCompiler:
                     "width": max(1.0, bounds["width"]),
                     "height": max(1.0, bounds["height"]),
                 }
-                return {
+                image_dict: dict[str, Any] = {
                     "id": node.id,
                     "name": name,
                     "type": "IMAGE",
@@ -147,17 +209,27 @@ class IRCompiler:
                     "cropBox": bounds,
                     "scaleMode": "CROP",
                 }
+                if (
+                    node.element
+                    and node.element.corner_radius is not None
+                    and node.element.corner_radius > 0
+                ):
+                    image_dict["cornerRadius"] = round(
+                        float(node.element.corner_radius), 2
+                    )
+                return image_dict
 
             if node.kind == "VECTOR":
                 el = node.element
                 icon_library = (ann.icon_library if ann else None) or "lucide"
                 icon_name = (ann.icon_name if ann else None) or "circle"
-                color = (
-                    el.colors.background_hex
-                    if el and el.colors
-                    else "#0F172A"
-                )
-                return {
+                if el and el.svg_path and el.colors:
+                    color = el.colors.foreground_hex
+                elif el and el.colors:
+                    color = el.colors.background_hex
+                else:
+                    color = "#0F172A"
+                vector_dict: dict[str, Any] = {
                     "id": node.id,
                     "name": name,
                     "type": "VECTOR",
@@ -168,6 +240,9 @@ class IRCompiler:
                     "iconName": icon_name,
                     "color": color,
                 }
+                if el and el.svg_path:
+                    vector_dict["svgPath"] = el.svg_path
+                return vector_dict
 
             # FRAME
             layout = node.auto_layout
@@ -180,6 +255,9 @@ class IRCompiler:
                 bg_hex = node.element.colors.background_hex
                 fills.append({"type": "SOLID", "color": bg_hex})
 
+            compiled_children = [compile_node(child) for child in node.children]
+            _normalize_sibling_row_font_sizes(compiled_children)
+
             frame_dict: dict[str, Any] = {
                 "id": node.id,
                 "name": name,
@@ -189,7 +267,7 @@ class IRCompiler:
                 "opacity": 1.0,
                 "layoutMode": layout.layout_mode if layout else "NONE",
                 "fills": fills,
-                "children": [compile_node(child) for child in node.children],
+                "children": compiled_children,
             }
 
             if not is_root and node.element:

@@ -56,15 +56,82 @@ def class_aware_nms(
         )
         selected: list[DetectedElement] = []
         for candidate in candidates:
-            if all(
-                compute_iou(candidate.bounds, existing.bounds) < iou_threshold
-                for existing in selected
-            ):
+            suppressed = False
+            for existing in selected:
+                iou = compute_iou(candidate.bounds, existing.bounds)
+                # Suppress nested/redundant inner CHART contours inside a wider CHART
+                if kind == "CHART" and containment_ratio(candidate.bounds, existing.bounds) >= 0.70:
+                    suppressed = True
+                    break
+                if iou >= iou_threshold:
+                    # Preserve progress bar accent fills nested inside wider tracks
+                    if candidate.bounds.height <= 16.0 and existing.bounds.height <= 16.0:
+                        cand_in_exist = (
+                            containment_ratio(candidate.bounds, existing.bounds) >= 0.85
+                            and candidate.bounds.width <= existing.bounds.width * 0.92
+                        )
+                        exist_in_cand = (
+                            containment_ratio(existing.bounds, candidate.bounds) >= 0.85
+                            and existing.bounds.width <= candidate.bounds.width * 0.92
+                        )
+                        if cand_in_exist or exist_in_cand:
+                            continue
+                    suppressed = True
+                    break
+            if not suppressed:
                 selected.append(candidate)
         kept.extend(selected)
 
-    kept.sort(key=lambda el: (el.bounds.y, el.bounds.x, -el.bounds.area, el.id))
-    return kept
+    # Cross-class cleanup for inner/outer Canny contour duplicates:
+    # - Drop BUTTON duplicates nested tightly inside an INPUT (e.g. 2-3px inset)
+    # - Drop CHART duplicates that coincide with an IMAGE (e.g. circular avatar)
+    # - Drop ICON duplicates that are just the inner border contour of a CONTAINER
+    #   (e.g. 149x149 ring contour inside a 157x157 circular icon button)
+    # - Drop phantom ICON/CONTAINER/BUTTON contours inside small cropped IMAGEs
+    #   (e.g. facial features detected inside portrait avatars or logo badges)
+    inputs = [el for el in kept if el.kind == "INPUT"]
+    images = [el for el in kept if el.kind == "IMAGE"]
+    small_images = [
+        img for img in images if img.bounds.width <= 300.0 and img.bounds.height <= 300.0
+    ]
+    containers = [el for el in kept if el.kind == "CONTAINER"]
+    final_kept: list[DetectedElement] = []
+    for el in kept:
+        if el.kind == "BUTTON" and any(
+            compute_iou(el.bounds, inp.bounds) >= 0.78 for inp in inputs
+        ):
+            continue
+        if el.kind == "CHART" and any(
+            compute_iou(el.bounds, img.bounds) >= 0.70
+            or containment_ratio(el.bounds, img.bounds) >= 0.80
+            for img in images
+        ):
+            continue
+        if el.kind == "ICON" and any(
+            compute_iou(el.bounds, cont.bounds) >= 0.78 for cont in containers
+        ):
+            continue
+        if el.kind in ("ICON", "CONTAINER", "BUTTON") and any(
+            containment_ratio(el.bounds, img.bounds) >= 0.75
+            and el.bounds.area < img.bounds.area
+            for img in small_images
+        ):
+            continue
+        final_kept.append(el)
+
+    final_kept.sort(key=lambda el: (el.bounds.y, el.bounds.x, -el.bounds.area, el.id))
+    return final_kept
+
+
+_LEAF_KINDS = frozenset({"TEXT", "ICON", "IMAGE", "CHART"})
+_ENCLOSING_PARENT_KINDS = frozenset({"CONTAINER", "BUTTON", "INPUT"})
+_RELAXED_CHILD_KINDS = frozenset({"TEXT", "ICON"})
+
+
+def _center_strictly_inside(inner: BoundingBox, outer: BoundingBox) -> bool:
+    cx = inner.x + inner.width / 2.0
+    cy = inner.y + inner.height / 2.0
+    return outer.x < cx < outer.x2 and outer.y < cy < outer.y2
 
 
 def build_containment_tree(
@@ -86,13 +153,24 @@ def build_containment_tree(
         for candidate in cloned:
             if candidate.id == child.id:
                 continue
+            # Leaf nodes (TEXT, ICON, IMAGE) must never become parents
+            if candidate.kind in _LEAF_KINDS:
+                continue
             # Parent must be strictly larger than child
             if candidate.bounds.area <= child.bounds.area * 1.05:
                 continue
+
+            ratio = containment_ratio(child.bounds, candidate.bounds)
             if (
-                containment_ratio(child.bounds, candidate.bounds)
-                < containment_threshold
+                child.kind in _RELAXED_CHILD_KINDS
+                and candidate.kind in _ENCLOSING_PARENT_KINDS
             ):
+                relaxed_threshold = min(containment_threshold, 0.70)
+                if ratio < relaxed_threshold and not _center_strictly_inside(
+                    child.bounds, candidate.bounds
+                ):
+                    continue
+            elif ratio < containment_threshold:
                 continue
 
             if best_parent is None:

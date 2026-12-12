@@ -15,8 +15,9 @@ describe("font fallback resolver & preloader", () => {
     expect(weightToFontStyle(300)).toBe("Light");
     expect(weightToFontStyle(400)).toBe("Regular");
     expect(weightToFontStyle(500)).toBe("Medium");
-    expect(weightToFontStyle(600)).toBe("SemiBold");
+    expect(weightToFontStyle(600)).toBe("Semi Bold");
     expect(weightToFontStyle(700)).toBe("Bold");
+    expect(weightToFontStyle(800)).toBe("Extra Bold");
     expect(weightToFontStyle(900)).toBe("Black");
   });
 
@@ -30,6 +31,7 @@ describe("font fallback resolver & preloader", () => {
       { family: "SF Pro Display", style: "SemiBold" },
       { family: "SF Pro Display", style: "Regular" },
       { family: "Inter", style: "SemiBold" },
+      { family: "Inter", style: "Semi Bold" },
       { family: "Inter", style: "Bold" },
       { family: "Inter", style: "Medium" },
       { family: "Inter", style: "Regular" },

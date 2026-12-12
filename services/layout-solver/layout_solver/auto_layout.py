@@ -160,6 +160,9 @@ def _infer_counter_alignment(
     )
     end_dev = sum(abs(e - max(child_ends)) for e in child_ends) / len(child_ends)
 
+    # Prefer MIN if children are tightly aligned to the start edge (e.g. avatar + top-aligned name)
+    if start_dev <= 2.5 and center_dev > 3.5:
+        return "MIN"
     # If children are well-centered within the container (e.g., navbar items)
     if center_dev <= 6.0:
         return "CENTER"
@@ -182,6 +185,18 @@ def infer_auto_layout(
         return AutoLayoutProps(layout_mode="NONE")
 
     padding = _compute_padding(container_bounds, children)
+
+    # If any child extends substantially outside the container (e.g. Order Book
+    # text overhanging a partial depth-bar fill), keep layout_mode="NONE" so
+    # Auto Layout does not shove or clip the overhanging text inside the bar.
+    if any(
+        c.x < container_bounds.x - 6.0
+        or c.x2 > container_bounds.x2 + 6.0
+        or c.y < container_bounds.y - 6.0
+        or c.y2 > container_bounds.y2 + 6.0
+        for c in children
+    ):
+        return AutoLayoutProps(layout_mode="NONE", padding=padding)
 
     if len(children) == 1:
         child = children[0]
@@ -242,6 +257,26 @@ def infer_auto_layout(
             gaps,
             [b.width for b in ordered],
         )
+        # Multi-column table rows/headers (5+ items) OR 3-4 item holding/list
+        # rows with extreme gap skew (e.g. [Logo, Title, Sparkline, Price] with
+        # 22px vs 320px gap) lose alignment if forced into one median itemSpacing.
+        if (
+            primary != "SPACE_BETWEEN"
+            and gaps
+            and (
+                (
+                    len(ordered) >= 5
+                    and (max(gaps) - min(gaps)) > 40.0
+                    and max(gaps) >= max(40.0, min(gaps) * 1.6)
+                )
+                or (
+                    len(ordered) >= 3
+                    and (max(gaps) - min(gaps)) > max(120.0, container_bounds.width * 0.14)
+                    and max(gaps) >= max(80.0, min(gaps) * 3.0)
+                )
+            )
+        ):
+            return AutoLayoutProps(layout_mode="NONE", padding=padding)
         counter = _infer_counter_alignment(
             container_bounds.y,
             container_bounds.y2,
@@ -288,14 +323,87 @@ def infer_auto_layout(
     return AutoLayoutProps(layout_mode="NONE", padding=padding)
 
 
+def _is_horizontal_divider(node: SolvedNode) -> bool:
+    return (
+        node.kind == "FRAME"
+        and node.bounds.height <= 3.0
+        and node.bounds.width >= 60.0
+    )
+
+
+def _is_vertical_divider(node: SolvedNode) -> bool:
+    return (
+        node.kind == "FRAME"
+        and node.bounds.width <= 3.0
+        and node.bounds.height >= 60.0
+    )
+
+
+def _horizontal_band_layout(
+    wrapper_bounds: BoundingBox,
+    band_boxes: Sequence[BoundingBox],
+) -> AutoLayoutProps:
+    """Build a HORIZONTAL AutoLayoutProps for a verified left-to-right row band."""
+    layout = infer_auto_layout(wrapper_bounds, band_boxes)
+    if layout.layout_mode == "HORIZONTAL":
+        return layout
+    # Respect layout_mode == "NONE" when infer_auto_layout intentionally fell
+    # back due to unequal multi-column table gaps (5+ items).
+    ordered = sorted(band_boxes, key=lambda b: (b.x, b.y))
+    gaps = [
+        max(0.0, ordered[i + 1].x - ordered[i].x2)
+        for i in range(len(ordered) - 1)
+    ]
+    if (
+        gaps
+        and (
+            (
+                len(ordered) >= 5
+                and (max(gaps) - min(gaps)) > 40.0
+                and max(gaps) >= max(40.0, min(gaps) * 1.6)
+            )
+            or (
+                len(ordered) >= 3
+                and (max(gaps) - min(gaps)) > max(120.0, wrapper_bounds.width * 0.14)
+                and max(gaps) >= max(80.0, min(gaps) * 3.0)
+            )
+        )
+    ):
+        return AutoLayoutProps(layout_mode="NONE", padding=layout.padding)
+    padding = _compute_padding(wrapper_bounds, ordered)
+    primary = _infer_primary_alignment(
+        wrapper_bounds.width,
+        padding.left,
+        padding.right,
+        gaps,
+        [b.width for b in ordered],
+    )
+    counter = _infer_counter_alignment(
+        wrapper_bounds.y,
+        wrapper_bounds.y2,
+        [b.y for b in ordered],
+        [b.y2 for b in ordered],
+    )
+    spacing = 0.0 if primary == "SPACE_BETWEEN" else round(float(median(gaps)), 2)
+    return AutoLayoutProps(
+        layout_mode="HORIZONTAL",
+        primary_axis_align_items=primary,
+        counter_axis_align_items=counter,
+        item_spacing=spacing,
+        padding=padding,
+    )
+
+
 def _group_mixed_rows(
     parent_id: str,
     children: list[SolvedNode],
 ) -> list[SolvedNode]:
     """
     When a container holds a mix of horizontally-aligned items and vertically-stacked
-    items (e.g., a header row above a column of cards), synthesize intermediate
-    HORIZONTAL Auto Layout wrapper frames around multi-item horizontal bands.
+    items (e.g., a header row above a column of cards, or a multi-row, multi-column
+    table card with avatars, text, pills, progress bars, and divider lines),
+    synthesize intermediate HORIZONTAL Auto Layout wrapper frames around multi-item
+    horizontal bands so the parent stacks cleanly as a VERTICAL Auto Layout frame.
     """
     if len(children) < 3:
         return children
@@ -311,13 +419,47 @@ def _group_mixed_rows(
     bands: list[list[SolvedNode]] = []
 
     for node in ordered:
+        # Keep horizontal and vertical divider lines standalone so a tall
+        # sidebar divider never fuses sidebar nav items with main-content cards.
+        if _is_horizontal_divider(node) or _is_vertical_divider(node):
+            bands.append([node])
+            continue
+
         placed = False
         for band in bands:
+            if len(band) == 1 and (
+                _is_horizontal_divider(band[0]) or _is_vertical_divider(band[0])
+            ):
+                continue
+            # Ensure horizontal non-overlap with existing items in the band so
+            # distinct stacked rows never merge into the same horizontal band.
+            if any(
+                node.bounds.x < item.bounds.x2 - 4.0
+                and item.bounds.x < node.bounds.x2 - 4.0
+                for item in band
+            ):
+                continue
+
             band_y1 = min(item.bounds.y for item in band)
             band_y2 = max(item.bounds.y2 for item in band)
+            band_h = band_y2 - band_y1
+            band_cy = (band_y1 + band_y2) / 2.0
             overlap = min(band_y2, node.bounds.y2) - max(band_y1, node.bounds.y)
-            min_h = min(band_y2 - band_y1, node.bounds.height)
-            if min_h > 0 and overlap >= min_h * 0.3:
+            min_h = min(band_h, node.bounds.height)
+            max_h = max(band_h, node.bounds.height)
+
+            # Avoid merging tiny sidebar items (15px text/icons) with huge
+            # multi-hundred-pixel cards (e.g. 334px chart card or 262px table)
+            # into a single horizontal band.
+            if max_h > 64.0 and min_h > 0 and (max_h / min_h) > 3.5:
+                continue
+
+            same_vertical_band = (
+                (min_h > 0 and overlap >= min_h * 0.3)
+                or (band_y1 - 2.0 <= node.bounds.cy <= band_y2 + 2.0)
+                or (abs(node.bounds.cy - band_cy) <= max(8.0, band_h * 0.45))
+            )
+            if same_vertical_band:
                 band.append(node)
                 placed = True
                 break
@@ -327,6 +469,23 @@ def _group_mixed_rows(
     if len(bands) < 2 or not any(len(band) >= 2 for band in bands):
         return children
 
+    # Order bands top-to-bottom so divider lines stay interleaved between rows
+    bands.sort(key=lambda b: (min(n.bounds.y for n in b), min(n.bounds.x for n in b)))
+
+    # If sibling single-frame rows inside this container share a common left
+    # edge (e.g. table rows 1-3 at x=273 while row 4 has no outer box and starts
+    # at x=290), align synthetic row wrappers to that common left edge so a
+    # parent VERTICAL Auto Layout does not shift the synthetic row leftward.
+    sibling_frame_xs = [
+        band[0].bounds.x
+        for band in bands
+        if len(band) == 1
+        and band[0].kind == "FRAME"
+        and not _is_horizontal_divider(band[0])
+        and not _is_vertical_divider(band[0])
+    ]
+    ref_left_x = min(sibling_frame_xs) if sibling_frame_xs else None
+
     grouped: list[SolvedNode] = []
     for idx, band in enumerate(bands):
         if len(band) == 1:
@@ -334,20 +493,28 @@ def _group_mixed_rows(
             continue
         band_sorted = sorted(band, key=lambda n: (n.bounds.x, n.bounds.y))
         band_boxes = [n.bounds for n in band_sorted]
-        if not _is_horizontal_row(band_boxes):
+        if any(
+            band_boxes[i + 1].x < band_boxes[i].x2 - 4.0
+            for i in range(len(band_boxes) - 1)
+        ):
             return children
 
         min_x = min(b.x for b in band_boxes)
         min_y = min(b.y for b in band_boxes)
         max_x2 = max(b.x2 for b in band_boxes)
         max_y2 = max(b.y2 for b in band_boxes)
+        wrapper_x = (
+            ref_left_x
+            if ref_left_x is not None and 4.0 < (min_x - ref_left_x) <= 40.0
+            else min_x
+        )
         wrapper_bounds = BoundingBox(
-            x=min_x,
+            x=wrapper_x,
             y=min_y,
-            width=max(0.0, max_x2 - min_x),
+            width=max(0.0, max_x2 - wrapper_x),
             height=max(0.0, max_y2 - min_y),
         )
-        wrapper_layout = infer_auto_layout(wrapper_bounds, band_boxes)
+        wrapper_layout = _horizontal_band_layout(wrapper_bounds, band_boxes)
         grouped.append(
             SolvedNode(
                 id=f"{parent_id}-row-{idx}",
@@ -362,14 +529,58 @@ def _group_mixed_rows(
     return grouped
 
 
+_Z_ORDER_RANK: dict[str, int] = {
+    "FRAME": 0,
+    "IMAGE": 1,
+    "VECTOR": 2,
+    "TEXT": 3,
+}
+
+
+def _z_order_key(node: SolvedNode) -> tuple[int, float, float, float, str]:
+    rank = _Z_ORDER_RANK.get(node.kind, 2)
+    area_key = -node.bounds.area if node.kind in ("FRAME", "IMAGE") else 0.0
+    return (rank, area_key, node.bounds.y, node.bounds.x, node.id)
+
+
 def _element_to_ir_kind(el: DetectedElement) -> str:
     if el.kind == "TEXT":
         return "TEXT"
     if el.kind == "IMAGE":
         return "IMAGE"
-    if el.kind == "ICON":
+    if el.kind in ("ICON", "CHART"):
         return "VECTOR"
     return "FRAME"
+
+
+def _snap_sibling_card_dimensions(children: list[SolvedNode]) -> None:
+    """
+    When 2+ sibling FRAME cards in a horizontal or vertical grid have nearly
+    identical dimensions (within ±3px due to Canny contour jitter, e.g. four KPI
+    cards at 141/139/141/140px), snap their width/height to the exact median so
+    matching cards have uniform, pixel-crisp sizes in Figma.
+    """
+    cards = [
+        c
+        for c in children
+        if c.kind == "FRAME"
+        and not c.synthetic
+        and c.bounds.width >= 60.0
+        and c.bounds.height >= 40.0
+    ]
+    if len(cards) < 2:
+        return
+
+    widths = [c.bounds.width for c in cards]
+    heights = [c.bounds.height for c in cards]
+    if (max(heights) - min(heights)) <= 4.0:
+        snapped_h = round(float(median(heights)), 2)
+        for c in cards:
+            c.bounds = c.bounds.model_copy(update={"height": snapped_h})
+    if (max(widths) - min(widths)) <= 4.0:
+        snapped_w = round(float(median(widths)), 2)
+        for c in cards:
+            c.bounds = c.bounds.model_copy(update={"width": snapped_w})
 
 
 def solve_layout_tree(extraction: Any) -> SolvedNode:
@@ -394,12 +605,15 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
 
         child_nodes = [build_node(cid) for cid in el.children_ids if cid in by_id]
         child_nodes = _group_mixed_rows(el.id, child_nodes)
+        _snap_sibling_card_dimensions(child_nodes)
         layout = infer_auto_layout(el.bounds, [c.bounds for c in child_nodes])
 
         if layout.layout_mode == "HORIZONTAL":
             child_nodes.sort(key=lambda c: (c.bounds.x, c.bounds.y))
         elif layout.layout_mode == "VERTICAL":
             child_nodes.sort(key=lambda c: (c.bounds.y, c.bounds.x))
+        else:
+            child_nodes.sort(key=_z_order_key)
 
         return SolvedNode(
             id=el.id,
@@ -429,6 +643,8 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
         root_children.sort(key=lambda c: (c.bounds.x, c.bounds.y))
     elif root_layout.layout_mode == "VERTICAL":
         root_children.sort(key=lambda c: (c.bounds.y, c.bounds.x))
+    else:
+        root_children.sort(key=_z_order_key)
 
     return SolvedNode(
         id="root",
