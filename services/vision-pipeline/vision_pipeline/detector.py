@@ -648,8 +648,8 @@ def _extract_filled_primitives(
             continue
 
         # Neutral filled status pill / badge or elevated tooltip card
-        # (e.g. subtle gray badge or white shadowed chart tooltip on light bg)
-        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
+        # (skip top mobile status bar so Wi-Fi/signal arcs stay crisp icons).
+        if not in_mobile_status_bar and pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
             patch2d = farr[y : y + bh, x : x + bw]
             patch = patch2d.reshape(-1, 3)
             med = np.median(patch, axis=0)
@@ -1229,7 +1229,12 @@ class OpenCVContourDetector(ElementDetector):
             seen_boxes.add(key)
 
             patch = arr[y : y + h, x : x + w]
+            in_mobile_status_bar = img_h > img_w * 1.4 and y < int(img_h * 0.055)
             kind = _classify_box(float(w), float(h), canvas_area, patch, dpi_scale=dpi_scale)
+            # Small wide arcs in the mobile status bar (e.g. 66x21 Wi-Fi top arc)
+            # must be classified as ICON, never as solid BUTTON/CONTAINER pills.
+            if in_mobile_status_bar and kind in ("BUTTON", "CONTAINER") and w <= int(round(56 * dpi_scale)) and h <= int(round(28 * dpi_scale)):
+                kind = "ICON"
             if kind == "BUTTON" and _is_bordered_input(arr, x, y, w, h, dpi_scale=dpi_scale):
                 kind = "INPUT"
             if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):

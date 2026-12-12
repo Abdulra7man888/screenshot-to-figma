@@ -636,16 +636,17 @@ export async function renderDesignDocument(
 
         if (parentFrame) {
           parentFrame.appendChild(created);
-          if (parentFrame.layoutMode === "NONE") {
-            const parentBounds = task.parentId
-              ? boundsRegistry.get(task.parentId)
-              : undefined;
-            if (parentBounds && "x" in created && "y" in created) {
-              created.x = task.node.bounds.x - parentBounds.x;
-              created.y = task.node.bounds.y - parentBounds.y;
-            }
-          }
+          const parentBounds = task.parentId
+            ? boundsRegistry.get(task.parentId)
+            : undefined;
           applyChildLayoutProps(created, task.node, parentFrame);
+          const usesRelativeCoords =
+            parentFrame.layoutMode === "NONE" ||
+            task.node.layoutPositioning === "ABSOLUTE";
+          if (usesRelativeCoords && parentBounds && "x" in created && "y" in created) {
+            created.x = task.node.bounds.x - parentBounds.x;
+            created.y = task.node.bounds.y - parentBounds.y;
+          }
         } else {
           figma.currentPage.appendChild(created);
         }

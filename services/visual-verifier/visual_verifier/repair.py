@@ -15,6 +15,7 @@ from visual_verifier.metrics import (
     find_mismatched_regions,
 )
 from visual_verifier.renderer import PillowPreviewRenderer, PreviewRenderer
+from visual_verifier.residual_recovery import recover_missing_residuals
 
 
 class VerificationResult(BaseModel):
@@ -105,7 +106,11 @@ def _repair_node_in_place(
             and float(cr) >= min(b_w, b_h) * 0.45
             and 0.8 <= (b_w / max(b_h, 1.0)) <= 1.25
         )
-        if node.get("fills") and not is_circular:
+        has_gradient = any(
+            isinstance(f, dict) and f.get("type") in ("GRADIENT_LINEAR", "GRADIENT_RADIAL")
+            for f in (node.get("fills") or [])
+        )
+        if node.get("fills") and not is_circular and not has_gradient:
             sampled_hex = _sample_patch_interior_hex(original_img, bounds or {})
             node["fills"] = [{"type": "SOLID", "color": sampled_hex}]
         if node.get("itemSpacing") is not None and float(node["itemSpacing"]) < 0:
@@ -152,6 +157,16 @@ class VisualVerifier:
         self.renderer = renderer or PillowPreviewRenderer()
         self.mismatch_threshold = mismatch_threshold
 
+    def _render_preview(
+        self,
+        ir_doc: dict[str, Any],
+        original_img: Image.Image,
+    ) -> Image.Image:
+        try:
+            return self.renderer.render(ir_doc, original_image=original_img)
+        except TypeError:
+            return self.renderer.render(ir_doc)
+
     def verify_and_repair(
         self,
         original_bytes: bytes,
@@ -162,7 +177,7 @@ class VisualVerifier:
             raise ValueError("original_bytes must not be empty.")
 
         original_img = Image.open(BytesIO(original_bytes)).convert("RGB")
-        rendered_img = self.renderer.render(ir_doc)
+        rendered_img = self._render_preview(ir_doc, original_img)
 
         initial_ssim = compute_ssim(original_img, rendered_img)
         initial_lpips = compute_lpips(original_img, rendered_img)
@@ -176,7 +191,7 @@ class VisualVerifier:
         )
 
         allowed_passes = min(max(0, int(max_passes)), self.HARD_MAX_PASSES)
-        if allowed_passes == 0 or not mismatches:
+        if allowed_passes == 0:
             return VerificationResult(
                 ir_doc=ir_doc,
                 initial_ssim=round(initial_ssim, 4),
@@ -189,7 +204,7 @@ class VisualVerifier:
                 improved=False,
             )
 
-        # Single bounded repair pass on mismatched subtrees only
+        # Single bounded repair + closed-loop residual recovery pass
         candidate_doc = copy.deepcopy(ir_doc)
         canvas = candidate_doc.get("canvas") or {}
         canvas_w = float(canvas.get("width", original_img.width))
@@ -205,7 +220,32 @@ class VisualVerifier:
                     _repair_node_in_place(target, original_img, canvas_w, canvas_h)
                     repaired_ids.append(region.node_id)
 
-        repaired_img = self.renderer.render(candidate_doc)
+        # Re-render after node fill repairs so residual recovery only flags
+        # genuinely missing elements rather than stale repaired-card diffs.
+        residual_base_img = (
+            self._render_preview(candidate_doc, original_img)
+            if repaired_ids
+            else rendered_img
+        )
+        recovered_ids = recover_missing_residuals(
+            original_img, residual_base_img, candidate_doc
+        )
+        repaired_ids.extend(recovered_ids)
+
+        if not repaired_ids:
+            return VerificationResult(
+                ir_doc=ir_doc,
+                initial_ssim=round(initial_ssim, 4),
+                initial_lpips=round(initial_lpips, 4),
+                final_ssim=round(initial_ssim, 4),
+                final_lpips=round(initial_lpips, 4),
+                passes_executed=0,
+                repaired_node_ids=[],
+                mismatched_regions=mismatches,
+                improved=False,
+            )
+
+        repaired_img = self._render_preview(candidate_doc, original_img)
         repaired_ssim = compute_ssim(original_img, repaired_img)
         repaired_lpips = compute_lpips(original_img, repaired_img)
         repaired_error = (1.0 - repaired_ssim) + repaired_lpips

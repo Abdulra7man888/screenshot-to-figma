@@ -502,6 +502,34 @@ class VisionPipeline:
                 cleaned_detected.append(el)
             reconciled_detected = cleaned_detected
 
+        # Promote square outer ICON badges that strictly enclose an inner ICON
+        # (e.g. subtle circular containers behind AWS Cloud or Blue Bottle Coffee)
+        # into clean circular CONTAINER frames so they render as crisp circles
+        # instead of noisy double-traced vector blobs.
+        icon_elements = [el for el in reconciled_detected if el.kind == "ICON"]
+        if len(icon_elements) >= 2:
+            promoted_detected: list[DetectedElement] = []
+            for el in reconciled_detected:
+                if (
+                    el.kind == "ICON"
+                    and 0.82 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.22
+                    and any(
+                        other is not el
+                        and containment_ratio(other.bounds, el.bounds) >= 0.85
+                        and el.bounds.area >= other.bounds.area * 2.2
+                        for other in icon_elements
+                    )
+                ):
+                    circ_r = round(min(el.bounds.width, el.bounds.height) / 2.0, 2)
+                    promoted_detected.append(
+                        el.model_copy(
+                            update={"kind": "CONTAINER", "corner_radius": circ_r}
+                        )
+                    )
+                else:
+                    promoted_detected.append(el)
+            reconciled_detected = promoted_detected
+
         ocr_elements = [
             DetectedElement(
                 id=f"ocr-{idx}",
@@ -517,6 +545,33 @@ class VisionPipeline:
             [*reconciled_detected, *ocr_elements],
             iou_threshold=self.nms_iou_threshold,
         )
+
+        # Drop stray empty square outline frames tightly wrapping a circular
+        # floating button/avatar (e.g. faint box behind Swap's purple ↑↓ circle).
+        circular_nodes = [
+            el
+            for el in merged
+            if el.kind in ("IMAGE", "BUTTON")
+            and el.corner_radius is not None
+            and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
+            and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
+        ]
+        if circular_nodes:
+            pruned_merged: list[DetectedElement] = []
+            for el in merged:
+                if (
+                    el.kind == "CONTAINER"
+                    and _count_ocr_centers_inside(el.bounds, ocr_regions) == 0
+                    and any(
+                        cn is not el
+                        and containment_ratio(cn.bounds, el.bounds) >= 0.85
+                        and el.bounds.area <= cn.bounds.area * 2.4
+                        for cn in circular_nodes
+                    )
+                ):
+                    continue
+                pruned_merged.append(el)
+            merged = pruned_merged
 
         colored: list[DetectedElement] = []
         for el in merged:

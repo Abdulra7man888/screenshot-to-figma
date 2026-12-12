@@ -846,6 +846,61 @@ def vectorize_donut_chart(
     return "".join(parts)
 
 
+def _detect_vertical_gridlines(
+    inner: np.ndarray,
+    dist: np.ndarray,
+    chroma: np.ndarray,
+    bg_chroma: float,
+    curve_mask: Optional[np.ndarray] = None,
+) -> list[tuple[float, str]]:
+    """Detect subtle full-height solid vertical gridlines inside a chart."""
+    inner_h, inner_w = inner.shape[:2]
+    if inner_h < 40 or inner_w < 40:
+        return []
+    non_curve = (
+        ~curve_mask
+        if curve_mask is not None
+        else np.ones((inner_h, inner_w), dtype=bool)
+    )
+    step = 3
+    ridge = np.zeros((inner_h, inner_w), dtype=bool)
+    diff_l = np.linalg.norm(inner[:, step:-step] - inner[:, : -2 * step], axis=2)
+    diff_r = np.linalg.norm(inner[:, step:-step] - inner[:, 2 * step :], axis=2)
+    ridge[:, step:-step] = (diff_l >= 5.0) & (diff_r >= 5.0) & non_curve[:, step:-step]
+    subtle = (
+        (dist >= 4.5)
+        & (dist <= 40.0)
+        & (np.abs(chroma - bg_chroma) <= 14.0)
+        & non_curve
+    )
+    grid_px = ridge | subtle
+    col_cov = np.mean(grid_px, axis=0)
+    cand_cols = np.nonzero(col_cov >= 0.45)[0]
+    if cand_cols.size == 0:
+        return []
+    bands: list[list[int]] = []
+    for c in cand_cols.tolist():
+        if c < 8 or c > inner_w - 8:
+            continue
+        if not bands or c > bands[-1][-1] + 2:
+            bands.append([c])
+        else:
+            bands[-1].append(c)
+    vlines: list[tuple[float, str]] = []
+    for band in bands:
+        if len(band) > 4:
+            continue
+        bmask = grid_px[:, band]
+        bpx = inner[:, band, :][bmask]
+        if bpx.size == 0:
+            continue
+        med = np.median(bpx, axis=0)
+        vlines.append((float(np.mean(band)), rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))))
+        if len(vlines) >= 8:
+            break
+    return vlines
+
+
 def is_candlestick_chart_patch(
     patch: np.ndarray,
     bg_rgb: tuple[int, int, int],
@@ -957,16 +1012,27 @@ def vectorize_candlestick_chart(
     green_bright = (g_ch > r_ch + 32.0) & (g_ch > b_ch + 14.0) & (dist >= 48.0)
     red_bright = (r_ch > g_ch + 36.0) & (r_ch > b_ch + 18.0) & (dist >= 48.0)
 
-    # Detect moving-average line (distinct purple/blue/amber accent not green/red)
+    # Detect moving-average line (distinct saturated purple/indigo/blue accent
+    # not green/red; exclude 4px outer margins to avoid chart border bleed).
     ma_mask = (
-        (b_ch > g_ch + 18.0) & (b_ch > r_ch - 35.0) & (dist >= 32.0) & ~green_all & ~red_all
+        (chroma >= 42.0)
+        & (b_ch > g_ch + 30.0)
+        & (b_ch > r_ch - 35.0)
+        & (dist >= 44.0)
+        & ~green_all
+        & ~red_all
     )
+    ma_mask[:4, :] = False
+    ma_mask[-4:, :] = False
+    ma_mask[:, :4] = False
+    ma_mask[:, -4:] = False
 
     # Detect horizontal & vertical subtle gridlines across chart background
     non_fg = ~(green_all | red_all | ma_mask)
     gridlines = _detect_horizontal_gridlines(
         rgb, dist, chroma, bg_chroma, 0, 0, curve_mask=~non_fg
     )
+    vgridlines = _detect_vertical_gridlines(rgb, dist, chroma, bg_chroma, curve_mask=~non_fg)
 
     # Extract bright candle bodies + centered wicks
     min_bw = max(2, int(round(3.0 * dpi_scale)))
@@ -1024,9 +1090,11 @@ def vectorize_candlestick_chart(
     if len(candles) < 6:
         return None
 
-    # Detect bottom volume bars (dimmer green/red bars in lower 25% of patch not overlapping bright candles)
+    # Detect bottom volume bars (dimmer green/red bars anchored near the lower
+    # chart baseline, filtering out tiny 1-3px dashed gridline specks).
     vol_top = int(h * 0.72)
-    vol_bars: list[tuple[float, float, float, float, str]] = []
+    raw_vol_bars: list[tuple[float, float, float, float, str]] = []
+    min_vol_h = max(5, int(round(5 * dpi_scale)))
     for full_mask, bright_mask in ((green_all, green_bright), (red_all, red_bright)):
         dim_only = full_mask[vol_top:, :] & ~bright_mask[vol_top:, :]
         opened_v = cv2.morphologyEx(dim_only.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
@@ -1036,18 +1104,33 @@ def vectorize_candlestick_chart(
             vy = int(stats[lbl, cv2.CC_STAT_TOP]) + vol_top
             vw = int(stats[lbl, cv2.CC_STAT_WIDTH])
             vh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            if min_bw <= vw <= max_bw and vh >= 4:
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if (
+                min_bw <= vw <= max_bw
+                and vh >= min_vol_h
+                and area >= int(vw * vh * 0.55)
+            ):
                 vpx = rgb[vy : vy + vh, vx : vx + vw][full_mask[vy : vy + vh, vx : vx + vw]]
                 if vpx.size == 0:
                     continue
                 med = np.median(vpx, axis=0)
                 vhex = rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
-                vol_bars.append((float(vx), float(vy), float(vw), float(vh), vhex))
+                raw_vol_bars.append((float(vx), float(vy), float(vw), float(vh), vhex))
+    # Keep volume bars aligned to the shared bottom baseline
+    vol_bars: list[tuple[float, float, float, float, str]] = []
+    if raw_vol_bars:
+        vol_base = float(np.percentile([vy + vh for _, vy, _, vh, _ in raw_vol_bars], 85))
+        base_tol = max(8.0, 10.0 * dpi_scale)
+        vol_bars = [
+            vb for vb in raw_vol_bars if abs((vb[1] + vb[3]) - vol_base) <= base_tol
+        ]
 
-    # Detect colored horizontal dashed price line (e.g. green dashed line at current price)
+    # Detect horizontal dashed price line (colored OR light gray/white dashed line
+    # spanning the upper/mid candle zone above the volume band).
     price_line: Optional[tuple[float, str]] = None
+    price_y_limit = int(h * 0.74)
     for mask_col in (green_all, red_all):
-        row_cov = np.mean(mask_col, axis=1)
+        row_cov = np.mean(mask_col[:price_y_limit, :], axis=1)
         cand_rows = np.nonzero((row_cov >= 0.14) & (row_cov <= 0.72))[0]
         for r in cand_rows.tolist():
             on_1d = mask_col[r, :].astype(np.int8)
@@ -1067,15 +1150,27 @@ def vectorize_candlestick_chart(
         if price_line is not None:
             break
 
-    # Trace moving-average overlay polyline if present
+    # Trace moving-average overlay polyline with median jump-outlier filtering
+    # so border/badge pixels never cause vertical spikes at left/right edges.
     ma_svg = ""
     if int(np.count_nonzero(ma_mask)) >= 30:
         step = max(2, min(5, w // 60))
-        ma_pts: list[tuple[float, float]] = []
+        candle_x_min = min(c[0] for c in candles) - 8.0 * dpi_scale
+        candle_x_max = max(c[0] + c[2] for c in candles) + 8.0 * dpi_scale
+        raw_ma_pts: list[tuple[float, float]] = []
         for cx in range(0, w, step):
-            ys = np.nonzero(ma_mask[:, cx])[0]
-            if ys.size > 0 and (int(ys[-1]) - int(ys[0])) <= int(24 * dpi_scale):
-                ma_pts.append((float(cx), float(np.median(ys))))
+            if cx < candle_x_min or cx > candle_x_max:
+                continue
+            ys = np.nonzero(ma_mask[:price_y_limit, cx])[0]
+            if ys.size > 0 and (int(ys[-1]) - int(ys[0])) <= int(22 * dpi_scale):
+                raw_ma_pts.append((float(cx), float(np.median(ys))))
+        # Reject isolated vertical jump outliers (> 28*dpi_scale from local median)
+        ma_pts: list[tuple[float, float]] = []
+        jump_limit = max(24.0, 28.0 * dpi_scale)
+        for i, (px, py) in enumerate(raw_ma_pts):
+            win_ys = [raw_ma_pts[j][1] for j in range(max(0, i - 2), min(len(raw_ma_pts), i + 3))]
+            if abs(py - float(np.median(win_ys))) <= jump_limit:
+                ma_pts.append((px, py))
         if len(ma_pts) >= 6:
             ma_med = np.median(rgb[ma_mask], axis=0)
             ma_hex = rgb_to_hex(int(ma_med[0]), int(ma_med[1]), int(ma_med[2]))
@@ -1104,6 +1199,11 @@ def vectorize_candlestick_chart(
         parts.append(
             f'<line x1="0" y1="{_format_coord(gy)}" x2="{w}" y2="{_format_coord(gy)}" '
             f'stroke="{ghex}" stroke-width="{grid_sw}"{dash_attr} opacity="0.85"/>'
+        )
+    for gx, ghex in vgridlines:
+        parts.append(
+            f'<line x1="{_format_coord(gx)}" y1="0" x2="{_format_coord(gx)}" y2="{h}" '
+            f'stroke="{ghex}" stroke-width="{grid_sw}" opacity="0.75"/>'
         )
     if price_line is not None:
         py, phex = price_line
