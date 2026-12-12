@@ -28,7 +28,6 @@ _PRESERVED_CAPS_SUFFIXES = (
     "TV",
     "VR",
     "AR",
-    "API",
     "SDK",
     "CLI",
     "SQL",
@@ -528,9 +527,13 @@ class RapidOCREngine(OCREngine):
                     det_box_thresh=self.det_box_thresh,
                     det_unclip_ratio=self.det_unclip_ratio,
                     det_thresh=self.det_thresh,
+                    use_cls=False,
                 )
             except TypeError:
-                self._client = RapidOCR()
+                try:
+                    self._client = RapidOCR(use_cls=False)
+                except TypeError:
+                    self._client = RapidOCR()
         return self._client
 
     def _run_client_on_array(

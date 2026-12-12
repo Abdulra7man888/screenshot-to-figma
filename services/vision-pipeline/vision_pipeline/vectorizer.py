@@ -21,9 +21,10 @@ def _open_points_to_smooth_svg_path(
     tension: float = 0.22,
 ) -> str:
     """
-    Convert an open polyline (shape `(N, 2)`) into a smooth, overshoot-clamped
-    Catmull-Rom Cubic Bézier SVG path (`M x y C c1x c1y c2x c2y x y ...`) so
-    line charts, sparklines, and candlestick EMA lines render as fluid splines.
+    Convert an open polyline (shape `(N, 2)`) into a C1-continuous,
+    overshoot-free Fritsch-Carlson Monotone Cubic Hermite SVG Bézier path
+    (`M x y C c1x c1y c2x c2y x y ...`) so line charts, sparklines, and
+    candlestick EMA curves render as silky-smooth splines with zero kinks.
     """
     n = int(len(pts))
     if n == 0:
@@ -36,35 +37,67 @@ def _open_points_to_smooth_svg_path(
             f"L {_format_coord(pts[1, 0])} {_format_coord(pts[1, 1])}"
         )
 
+    xs = pts[:, 0].astype(np.float64)
+    ys = pts[:, 1].astype(np.float64)
+    dxs = np.diff(xs)
+    dys = np.diff(ys)
+
+    # Check if x is strictly monotonic (standard time-series / chart curves)
+    if bool(np.all(dxs > 1e-3)):
+        slopes = dys / dxs
+        tangents = np.zeros(n, dtype=np.float64)
+        tangents[0] = slopes[0]
+        tangents[-1] = slopes[-1]
+        for i in range(1, n - 1):
+            m0 = slopes[i - 1]
+            m1 = slopes[i]
+            if m0 * m1 <= 0.0:
+                # Exact horizontal tangent at local peaks and troughs (zero overshoot)
+                tangents[i] = 0.0
+            else:
+                # Weighted harmonic mean (Fritsch-Carlson) handles uneven knot spacing cleanly
+                w0 = 2.0 * dxs[i] + dxs[i - 1]
+                w1 = dxs[i] + 2.0 * dxs[i - 1]
+                tangents[i] = (w0 + w1) / (w0 / m0 + w1 / m1)
+
+        cmds = [f"M {_format_coord(xs[0])} {_format_coord(ys[0])}"]
+        for i in range(n - 1):
+            dx = dxs[i]
+            c1x = xs[i] + dx / 3.0
+            c1y = ys[i] + tangents[i] * (dx / 3.0)
+            c2x = xs[i + 1] - dx / 3.0
+            c2y = ys[i + 1] - tangents[i + 1] * (dx / 3.0)
+            cmds.append(
+                f"C {_format_coord(c1x)} {_format_coord(c1y)} "
+                f"{_format_coord(c2x)} {_format_coord(c2y)} "
+                f"{_format_coord(xs[i + 1])} {_format_coord(ys[i + 1])}"
+            )
+        return " ".join(cmds)
+
+    # Fallback for non-monotonic paths: centripetal tangent scaling preserving C1 direction
     cmds = [f"M {_format_coord(pts[0, 0])} {_format_coord(pts[0, 1])}"]
     for i in range(n - 1):
         p_prev = pts[max(0, i - 1)]
         p0 = pts[i]
         p1 = pts[i + 1]
         p_next = pts[min(n - 1, i + 2)]
-
+        seg_len = float(np.linalg.norm(p1 - p0))
+        if seg_len < 1e-4:
+            continue
         t0 = (p1 - p_prev) * tension
         t1 = (p_next - p0) * tension
-
+        l0 = float(np.linalg.norm(t0))
+        l1 = float(np.linalg.norm(t1))
+        max_h = seg_len * 0.38
+        if l0 > max_h:
+            t0 = t0 * (max_h / l0)
+        if l1 > max_h:
+            t1 = t1 * (max_h / l1)
         c1 = p0 + t0
         c2 = p1 - t1
-        # Keep x strictly non-crossing (c1x <= c2x) and clamp y to prevent loops
-        dx_seg = float(p1[0] - p0[0])
-        if dx_seg >= 0.0:
-            c1x = float(np.clip(c1[0], p0[0], p0[0] + dx_seg * 0.45))
-            c2x = float(np.clip(c2[0], p0[0] + dx_seg * 0.55, p1[0]))
-        else:
-            min_x, max_x = min(p0[0], p1[0]), max(p0[0], p1[0])
-            c1x = float(np.clip(c1[0], min_x, max_x))
-            c2x = float(np.clip(c2[0], min_x, max_x))
-        min_y, max_y = min(p0[1], p1[1]), max(p0[1], p1[1])
-        pad_y = max(2.0, (max_y - min_y) * 0.16)
-        c1y = float(np.clip(c1[1], min_y - pad_y, max_y + pad_y))
-        c2y = float(np.clip(c2[1], min_y - pad_y, max_y + pad_y))
-
         cmds.append(
-            f"C {_format_coord(c1x)} {_format_coord(c1y)} "
-            f"{_format_coord(c2x)} {_format_coord(c2y)} "
+            f"C {_format_coord(c1[0])} {_format_coord(c1[1])} "
+            f"{_format_coord(c2[0])} {_format_coord(c2[1])} "
             f"{_format_coord(p1[0])} {_format_coord(p1[1])}"
         )
     return " ".join(cmds)
@@ -303,7 +336,8 @@ def _detect_horizontal_gridlines(
     """
     Detect solid or dashed horizontal gridlines spanning across the chart
     interior — even where a gridline crosses a translucent gradient area fill —
-    by checking local vertical contrast against rows ±3px above and below.
+    using tight vertical ridge contrast, vertical non-maximum suppression (to
+    prevent double/triple bands), and high-contrast peak color sampling.
     Returns `(y_coord, hex_color, is_dashed)` tuples.
     """
     inner_h, inner_w = inner.shape[:2]
@@ -316,52 +350,44 @@ def _detect_horizontal_gridlines(
         else np.ones((inner_h, inner_w), dtype=bool)
     )
 
-    # Local vertical ridge test works over both flat backgrounds and smooth
-    # vertical gradient area fills (where row[r] ≈ average of r-step and r+step).
-    # Scale ridge offset by chart height so 4-5px retina dashed lines are caught.
-    step = max(3, min(9, int(round(inner_h / 52.0))))
+    # Tight vertical ridge offset (2-4px) prevents single gridlines from splitting
+    # into twin bands and rejects broad area-fill shading steps.
+    step = max(2, min(4, int(round(inner_h / 110.0))))
     if inner_h <= step * 2 + 2:
-        step = max(2, (inner_h - 3) // 2)
+        step = max(1, (inner_h - 3) // 2)
     ridge = np.zeros((inner_h, inner_w), dtype=bool)
+    ridge_strength = np.zeros((inner_h, inner_w), dtype=np.float32)
     diff_up = np.linalg.norm(inner[step:-step] - inner[: -2 * step], axis=2)
     diff_dn = np.linalg.norm(inner[step:-step] - inner[2 * step :], axis=2)
-    # Light-mode dashboards often use ultra-faint #F1F5F9 gridlines on #FFFFFF,
-    # and dark-mode charts use subtle #1A2130 dashed lines on #0C0F14.
+    min_diff = np.minimum(diff_up, diff_dn)
     med_lum = float(np.median(inner))
-    ridge_thresh = 4.5 if med_lum >= 200.0 else 5.0
+    ridge_thresh = 5.0 if med_lum >= 200.0 else 5.5
+    # Reject high-chroma colored curve/fill edges from triggering neutral gridlines
+    neutral_ok = np.abs(chroma[step:-step] - bg_chroma) <= 28.0
     ridge[step:-step] = (
-        (diff_up >= ridge_thresh) & (diff_dn >= ridge_thresh) & non_curve[step:-step]
+        (min_diff >= ridge_thresh) & non_curve[step:-step] & neutral_ok
     )
+    ridge_strength[step:-step] = np.where(ridge[step:-step], min_diff, 0.0)
 
-    # Also keep flat-background subtle test ONLY on rows that are NOT uniform
-    # solid background bands (row_cov < 0.85 prevents whole background slabs
-    # from merging into a giant band when area fills tint the chart median).
-    subtle_raw = (
-        (dist >= 5.5)
-        & (dist <= 52.0)
-        & (np.abs(chroma - bg_chroma) <= 24.0)
-        & non_curve
-    )
-    subtle_row_cov = np.mean(subtle_raw, axis=1)
-    subtle = subtle_raw & (subtle_row_cov[:, None] < 0.85)
-    grid_px = ridge | subtle
-
-    row_cov = np.mean(grid_px, axis=1)
+    # Compute row coverage strictly over non-masked columns so tooltips/curves
+    # never suppress true gridlines or create fake step-edge lines.
+    valid_cols = np.maximum(1, np.sum(non_curve, axis=1))
+    row_cov = np.sum(ridge, axis=1) / valid_cols
     candidate_rows = np.nonzero(row_cov >= 0.14)[0]
     grid_rows_list: list[int] = []
     for r in candidate_rows.tolist():
-        xs = np.nonzero(grid_px[r])[0]
+        xs = np.nonzero(ridge[r])[0]
         if (
             xs.size >= 6
-            and int(xs[0]) <= int(inner_w * 0.25)
-            and int(xs[-1]) >= int(inner_w * 0.75)
+            and int(xs[0]) <= int(inner_w * 0.28)
+            and int(xs[-1]) >= int(inner_w * 0.72)
         ):
             grid_rows_list.append(r)
     if not grid_rows_list:
         return []
 
-    # Group contiguous rows into single gridline bands (1-12px thick on 3x retina)
-    max_band_thick = max(6, min(14, int(round(inner_h / 36.0))))
+    # Group contiguous rows into single gridline bands
+    max_band_thick = max(5, min(10, int(round(inner_h / 45.0))))
     bands: list[list[int]] = []
     for r in grid_rows_list:
         if not bands or r > bands[-1][-1] + 2:
@@ -369,26 +395,49 @@ def _detect_horizontal_gridlines(
         else:
             bands[-1].append(r)
 
-    lines: list[tuple[float, str, bool]] = []
+    raw_candidates: list[tuple[float, float, str, bool]] = []  # (score, y, hex, dashed)
     for band in bands:
         if len(band) > max_band_thick:
             continue
+        band_scores = [float(np.sum(ridge_strength[r])) for r in band]
+        peak_idx = int(np.argmax(band_scores))
+        peak_r = band[peak_idx]
         y_center = float(np.mean(band)) + float(oy)
-        band_mask = grid_px[band, :]
+        band_mask = ridge[band, :]
         band_pixels = inner[band, :, :][band_mask]
+        band_str = ridge_strength[band, :][band_mask]
         if band_pixels.size == 0:
             continue
-        med = np.median(band_pixels, axis=0)
+        # Sample true gridline color from top 75th-95th contrast ridge pixels
+        # (avoids anti-aliased background averaging that washes gridlines invisible).
+        p75 = float(np.percentile(band_str, 75))
+        peak_px = band_pixels[band_str >= p75]
+        med = np.median(peak_px if peak_px.size > 0 else band_pixels, axis=0)
         on_1d = np.any(band_mask, axis=0).astype(np.int8)
         transitions = int(np.count_nonzero(np.diff(on_1d) == 1))
         is_dashed = transitions >= 5 and float(np.mean(on_1d)) < 0.82
-        lines.append(
-            (y_center, rgb_to_hex(int(med[0]), int(med[1]), int(med[2])), is_dashed)
+        raw_candidates.append(
+            (
+                float(np.mean(ridge_strength[peak_r, ridge[peak_r]])) * float(row_cov[peak_r]),
+                y_center,
+                rgb_to_hex(int(med[0]), int(med[1]), int(med[2])),
+                is_dashed,
+            )
         )
-        if len(lines) >= 8:
+
+    # Vertical non-maximum suppression: keep the strongest gridline within min_gap
+    min_gap = max(12.0, inner_h * 0.08)
+    raw_candidates.sort(key=lambda item: -item[0])
+    kept: list[tuple[float, str, bool]] = []
+    for _score, gy, ghex, is_dashed in raw_candidates:
+        if any(abs(gy - ky) < min_gap for ky, _, _ in kept):
+            continue
+        kept.append((gy, ghex, is_dashed))
+        if len(kept) >= 7:
             break
 
-    return lines
+    kept.sort(key=lambda item: item[0])
+    return kept
 
 
 def _detect_chart_highlight_dots(
@@ -557,6 +606,7 @@ def vectorize_chart(
         return None
 
     working = patch[:, :, :3].copy()
+    ignore_full = np.zeros((h, w), dtype=bool)
     if mask_boxes:
         bg_u8 = np.array(bg_rgb, dtype=np.uint8)
         for mx1, my1, mx2, my2 in mask_boxes:
@@ -566,9 +616,16 @@ def vectorize_chart(
             cy2 = max(0, min(h, int(my2)))
             if cx2 > cx1 and cy2 > cy1:
                 working[cy1:cy2, cx1:cx2] = bg_u8
+                # Expand boolean ignore mask by 6px so hard tooltip mask edges
+                # never trigger phantom solid/dashed horizontal or vertical gridlines.
+                ignore_full[
+                    max(0, cy1 - 6) : min(h, cy2 + 6),
+                    max(0, cx1 - 6) : min(w, cx2 + 6),
+                ] = True
 
     pad = 4 if (h >= 40 and w >= 56) else 2
     inner = working[pad:-pad, pad:-pad, :3].astype(np.float32)
+    ignore_inner = ignore_full[pad:-pad, pad:-pad]
     inner_h, inner_w = inner.shape[:2]
     if inner_h < 16 or inner_w < 32:
         return None
@@ -652,16 +709,23 @@ def vectorize_chart(
     if x_span < float(inner_w) * 0.30:
         return None
 
-    # Light Gaussian smoothing on y(x) to remove 1px pixel staircase jitter
+    # Smooth y(x) with 2 gentle passes of a 5-point Gaussian kernel to remove
+    # pixel staircase jitter while keeping peak/trough amplitude intact.
     pts_arr = np.array(raw_pts, dtype=np.float32)
-    if len(pts_arr) >= 5:
+    if len(pts_arr) >= 7:
+        k5 = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
         ys_s = pts_arr[:, 1].copy()
-        ys_s[1:-1] = 0.25 * pts_arr[:-2, 1] + 0.50 * pts_arr[1:-1, 1] + 0.25 * pts_arr[2:, 1]
+        for _ in range(2):
+            ys_p = np.pad(ys_s, (2, 2), mode="edge")
+            ys_s = np.convolve(ys_p, k5, mode="valid").astype(np.float32)
+        ys_s[0] = pts_arr[0, 1]
+        ys_s[-1] = pts_arr[-1, 1]
         pts_arr[:, 1] = ys_s
 
-    # Simplify gently and convert to smooth Catmull-Rom Cubic Bézier spline
+    # Use tighter Douglas-Peucker simplification so smooth bends retain enough
+    # knots for our C1 Fritsch-Carlson Monotone Cubic Hermite spline.
     is_full_chart = w >= 240 and h >= 100
-    poly_eps = 2.0 if is_full_chart else 1.2
+    poly_eps = 1.2 if is_full_chart else 0.8
     approx = cv2.approxPolyDP(
         pts_arr.reshape(-1, 1, 2), poly_eps, False
     ).reshape(-1, 2)
@@ -697,11 +761,21 @@ def vectorize_chart(
     # Detect faint horizontal gridlines (solid or dashed) and vertical dashed
     # drop-lines on full-sized charts (skip compact sparklines which have none).
     bg_chroma = float(np.max(bg) - np.min(bg))
+    grid_exclude = curve_mask | ignore_inner
     if w >= 240 and h >= 100:
         gridlines = _detect_horizontal_gridlines(
-            inner, dist, chroma, bg_chroma, pad, pad, curve_mask=curve_mask
+            inner, dist, chroma, bg_chroma, pad, pad, curve_mask=grid_exclude
         )
-        vlines = _detect_vertical_dashed_lines(inner, pad, pad, curve_mask=curve_mask)
+        vlines = _detect_vertical_dashed_lines(inner, pad, pad, curve_mask=grid_exclude)
+        # Filter vertical drop-lines to those aligned near a highlight dot when dots exist
+        if highlight_dots and len(vlines) > 1:
+            aligned_v = [
+                vl
+                for vl in vlines
+                if any(abs(vl[0] - d[0]) <= max(18.0, d[2] * 3.0) for d in highlight_dots)
+            ]
+            if aligned_v:
+                vlines = aligned_v
     else:
         gridlines = []
         vlines = []
@@ -758,16 +832,26 @@ def vectorize_chart(
         f'stroke-linecap="round" stroke-linejoin="round" d="{line_d}"/>'
     )
     if is_full_chart:
-        for dcx, dcy, dr, dfill, _dstroke in highlight_dots:
-            # Soft outer translucent glow + crisp bright inner indicator dot
-            parts.append(
-                f'<circle cx="{_format_coord(dcx)}" cy="{_format_coord(dcy)}" '
-                f'r="{_format_coord(dr * 1.85)}" fill="{accent_hex}" opacity="0.26"/>'
-            )
-            parts.append(
-                f'<circle cx="{_format_coord(dcx)}" cy="{_format_coord(dcy)}" '
-                f'r="{_format_coord(dr)}" fill="{dfill}"/>'
-            )
+        bg_lum = float(0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2])
+        for dcx, dcy, dr, dfill, dstroke in highlight_dots:
+            # Distinguish light-mode crisp bordered marker (e.g. blue dot with
+            # solid white ring on PulseAI) from dark-mode glowing marker.
+            if bg_lum >= 180.0:
+                ring_sw = round(max(1.8, min(3.5, dr * 0.45)), 1)
+                parts.append(
+                    f'<circle cx="{_format_coord(dcx)}" cy="{_format_coord(dcy)}" '
+                    f'r="{_format_coord(dr)}" fill="{dfill}" '
+                    f'stroke="{dstroke}" stroke-width="{ring_sw}"/>'
+                )
+            else:
+                parts.append(
+                    f'<circle cx="{_format_coord(dcx)}" cy="{_format_coord(dcy)}" '
+                    f'r="{_format_coord(dr * 1.85)}" fill="{accent_hex}" opacity="0.28"/>'
+                )
+                parts.append(
+                    f'<circle cx="{_format_coord(dcx)}" cy="{_format_coord(dcy)}" '
+                    f'r="{_format_coord(dr)}" fill="{dfill}"/>'
+                )
     else:
         # Compact sparklines often finish with a crisp endpoint dot (e.g. NVDA/BTC/AAPL)
         end_x, end_y = float(approx[-1][0]), float(approx[-1][1])
@@ -934,6 +1018,35 @@ def vectorize_donut_chart(
     if not valid_segs:
         return None
 
+    # Detect whether donut arc segments use rounded end-caps by comparing
+    # radial ink thickness right at segment tips (±0.5° inward) vs 8° inward.
+    rounded_votes = 0
+    cap_checks = 0
+    for s_deg, e_deg, _ in valid_segs:
+        if (e_deg - s_deg) < 18.0:
+            continue
+        for tip_d, in_d in ((s_deg + 0.5, s_deg + 8.0), (e_deg - 0.5, e_deg - 8.0)):
+            def _spoke_thickness(deg_val: float) -> int:
+                rad = np.deg2rad(deg_val)
+                ca, sa = float(np.cos(rad)), float(np.sin(rad))
+                cnt = 0
+                for sr in np.linspace(r_in, r_out, max(8, int(round(stroke_w)))):
+                    sx, sy = int(round(cx + sr * ca)), int(round(cy + sr * sa))
+                    if 0 <= sx < w and 0 <= sy < h and ring_mask[sy, sx]:
+                        cnt += 1
+                return cnt
+
+            t_tip = _spoke_thickness(tip_d)
+            t_in = _spoke_thickness(in_d)
+            if t_in >= 4:
+                cap_checks += 1
+                if t_tip <= t_in * 0.84:
+                    rounded_votes += 1
+    use_round_caps = cap_checks >= 2 and (rounded_votes / float(cap_checks)) >= 0.40
+    cap_inset_deg = (
+        float(np.degrees((stroke_w * 0.48) / max(r_mid, 1.0))) if use_round_caps else 0.0
+    )
+
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
         f'viewBox="0 0 {w} {h}">'
@@ -947,19 +1060,26 @@ def vectorize_donut_chart(
                 f'stroke-width="{_format_coord(stroke_w)}"/>'
             )
             continue
-        rad1 = np.deg2rad(s_deg)
-        rad2 = np.deg2rad(e_deg)
+        if use_round_caps and sweep > cap_inset_deg * 2.0 + 2.0:
+            s_draw = s_deg + cap_inset_deg
+            e_draw = e_deg - cap_inset_deg
+        else:
+            s_draw, e_draw = s_deg, e_deg
+        draw_sweep = e_draw - s_draw
+        rad1 = np.deg2rad(s_draw)
+        rad2 = np.deg2rad(e_draw)
         x1 = cx + r_mid * float(np.cos(rad1))
         y1 = cy + r_mid * float(np.sin(rad1))
         x2 = cx + r_mid * float(np.cos(rad2))
         y2 = cy + r_mid * float(np.sin(rad2))
-        large_arc = 1 if sweep > 180.0 else 0
+        large_arc = 1 if draw_sweep > 180.0 else 0
+        cap_attr = "round" if use_round_caps else "butt"
         parts.append(
             f'<path d="M {_format_coord(x1)} {_format_coord(y1)} '
             f'A {_format_coord(r_mid)} {_format_coord(r_mid)} 0 {large_arc} 1 '
             f'{_format_coord(x2)} {_format_coord(y2)}" '
             f'fill="none" stroke="{seg_hex}" stroke-width="{_format_coord(stroke_w)}" '
-            f'stroke-linecap="butt"/>'
+            f'stroke-linecap="{cap_attr}"/>'
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -983,9 +1103,13 @@ def _detect_vertical_gridlines(
     )
     step = 3
     ridge = np.zeros((inner_h, inner_w), dtype=bool)
+    ridge_str = np.zeros((inner_h, inner_w), dtype=np.float32)
     diff_l = np.linalg.norm(inner[:, step:-step] - inner[:, : -2 * step], axis=2)
     diff_r = np.linalg.norm(inner[:, step:-step] - inner[:, 2 * step :], axis=2)
-    ridge[:, step:-step] = (diff_l >= 5.0) & (diff_r >= 5.0) & non_curve[:, step:-step]
+    min_d = np.minimum(diff_l, diff_r)
+    neutral_ok = np.abs(chroma[:, step:-step] - bg_chroma) <= 18.0
+    ridge[:, step:-step] = (min_d >= 4.5) & non_curve[:, step:-step] & neutral_ok
+    ridge_str[:, step:-step] = np.where(ridge[:, step:-step], min_d, 0.0)
     subtle = (
         (dist >= 4.5)
         & (dist <= 40.0)
@@ -993,8 +1117,11 @@ def _detect_vertical_gridlines(
         & non_curve
     )
     grid_px = ridge | subtle
-    col_cov = np.mean(grid_px, axis=0)
-    cand_cols = np.nonzero(col_cov >= 0.45)[0]
+    # Normalize coverage by non-occluded rows so candles/volume bars crossing a
+    # vertical gridline do not cause it to drop below threshold.
+    valid_rows = np.maximum(1, np.sum(non_curve, axis=0))
+    col_cov = np.sum(grid_px, axis=0) / valid_rows
+    cand_cols = np.nonzero((col_cov >= 0.38) & (valid_rows >= inner_h * 0.25))[0]
     if cand_cols.size == 0:
         return []
     bands: list[list[int]] = []
@@ -1005,18 +1132,31 @@ def _detect_vertical_gridlines(
             bands.append([c])
         else:
             bands[-1].append(c)
-    vlines: list[tuple[float, str]] = []
+    raw_v: list[tuple[float, float, str]] = []
     for band in bands:
-        if len(band) > 4:
+        if len(band) > 5:
             continue
         bmask = grid_px[:, band]
         bpx = inner[:, band, :][bmask]
         if bpx.size == 0:
             continue
-        med = np.median(bpx, axis=0)
-        vlines.append((float(np.mean(band)), rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))))
+        bstr = ridge_str[:, band][bmask]
+        p75 = float(np.percentile(bstr, 75)) if bstr.size > 0 else 0.0
+        peak_px = bpx[bstr >= p75] if p75 > 0 else bpx
+        med = np.median(peak_px if peak_px.size > 0 else bpx, axis=0)
+        score = float(np.mean(col_cov[band]))
+        raw_v.append((score, float(np.mean(band)), rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))))
+    # Horizontal non-maximum suppression so twin edges don't duplicate
+    min_gap = max(24.0, inner_w * 0.08)
+    raw_v.sort(key=lambda item: -item[0])
+    vlines: list[tuple[float, str]] = []
+    for _sc, gx, ghex in raw_v:
+        if any(abs(gx - kx) < min_gap for kx, _ in vlines):
+            continue
+        vlines.append((gx, ghex))
         if len(vlines) >= 8:
             break
+    vlines.sort(key=lambda item: item[0])
     return vlines
 
 
@@ -1153,7 +1293,28 @@ def vectorize_candlestick_chart(
     )
     vgridlines = _detect_vertical_gridlines(rgb, dist, chroma, bg_chroma, curve_mask=~non_fg)
 
-    # Extract bright candle bodies + centered wicks
+    # Spatially separate the upper candlestick plot from the lower volume
+    # histogram by locating the quiet horizontal gap between candle lows and
+    # volume tops (prevents muted volume bars from being traced as mini-candles
+    # with wicks!).
+    fg_colored = green_all | red_all
+    row_fg_cov = np.mean(fg_colored, axis=1)
+    y_search_lo = int(h * 0.68)
+    y_search_hi = int(h * 0.90)
+    vol_top = int(h * 0.80)
+    if y_search_hi > y_search_lo + 6:
+        # Look for a quiet horizontal valley (cov < 0.03) below candles and above volume bars
+        bottom_has_vol = float(np.max(row_fg_cov[int(h * 0.88) :])) >= 0.08
+        if bottom_has_vol:
+            valley_slice = row_fg_cov[y_search_lo:y_search_hi]
+            # Prefer the lowest valley row that still sits above the volume cluster
+            quiet = np.nonzero(valley_slice <= max(0.025, float(np.min(valley_slice)) + 0.015))[0]
+            if quiet.size > 0:
+                vol_top = y_search_lo + int(quiet[-1])
+            else:
+                vol_top = y_search_lo + int(np.argmin(valley_slice))
+
+    # Extract bright candle bodies + centered wicks STRICTLY above `vol_top`
     min_bw = max(2, int(round(3.0 * dpi_scale)))
     max_bw = max(22, int(round(20 * dpi_scale)))
     k_body = cv2.getStructuringElement(cv2.MORPH_RECT, (min_bw, 3))
@@ -1162,7 +1323,8 @@ def vectorize_candlestick_chart(
     # (bx, by, bw, bh, wick_y1, wick_y2, hex)
 
     for bright_mask, full_mask in ((green_bright, green_all), (red_bright, red_all)):
-        opened = cv2.morphologyEx(bright_mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
+        candle_zone_bright = bright_mask[:vol_top, :]
+        opened = cv2.morphologyEx(candle_zone_bright.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
         n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(opened)
         for lbl in range(1, n_lbl):
             bx = int(stats[lbl, cv2.CC_STAT_LEFT])
@@ -1193,7 +1355,7 @@ def vectorize_candlestick_chart(
                         break
             wick_y2 = by + bh
             gap_run = 0
-            for yy in range(by + bh, min(h, by + bh + int(h * 0.30))):
+            for yy in range(by + bh, min(vol_top, by + bh + int(h * 0.30))):
                 if np.any(full_mask[yy, wx1:wx2]):
                     wick_y2 = yy + 1
                     gap_run = 0
@@ -1209,14 +1371,17 @@ def vectorize_candlestick_chart(
     if len(candles) < 6:
         return None
 
-    # Detect bottom volume bars (dimmer green/red bars anchored near the lower
-    # chart baseline, filtering out tiny 1-3px dashed gridline specks).
-    vol_top = int(h * 0.72)
+    # Detect bottom volume bars directly from `full_mask[vol_top:, :]` as clean,
+    # flat-topped vertical rectangles anchored to a shared flat bottom baseline
+    # (never carved up by `~bright_mask` or traced with candlestick wicks!).
     raw_vol_bars: list[tuple[float, float, float, float, str]] = []
-    min_vol_h = max(5, int(round(5 * dpi_scale)))
-    for full_mask, bright_mask in ((green_all, green_bright), (red_all, red_bright)):
-        dim_only = full_mask[vol_top:, :] & ~bright_mask[vol_top:, :]
-        opened_v = cv2.morphologyEx(dim_only.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_body)
+    min_vol_h = max(4, int(round(4 * dpi_scale)))
+    k_vol_close = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(3, int(round(4 * dpi_scale)))))
+    for full_mask in (green_all, red_all):
+        vol_band = full_mask[vol_top:, :].astype(np.uint8) * 255
+        # Bridge any thin horizontal gridline cutting through a volume bar
+        vol_closed = cv2.morphologyEx(vol_band, cv2.MORPH_CLOSE, k_vol_close)
+        opened_v = cv2.morphologyEx(vol_closed, cv2.MORPH_OPEN, k_body)
         n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(opened_v)
         for lbl in range(1, n_lbl):
             vx = int(stats[lbl, cv2.CC_STAT_LEFT])
@@ -1235,22 +1400,38 @@ def vectorize_candlestick_chart(
                 med = np.median(vpx, axis=0)
                 vhex = rgb_to_hex(int(med[0]), int(med[1]), int(med[2]))
                 raw_vol_bars.append((float(vx), float(vy), float(vw), float(vh), vhex))
-    # Keep volume bars aligned to the shared bottom baseline
+    # Snap all volume bars cleanly to the shared bottom baseline and uniform bar width
     vol_bars: list[tuple[float, float, float, float, str]] = []
     if raw_vol_bars:
         vol_base = float(np.percentile([vy + vh for _, vy, _, vh, _ in raw_vol_bars], 85))
-        base_tol = max(8.0, 10.0 * dpi_scale)
-        vol_bars = [
+        base_tol = max(10.0, 12.0 * dpi_scale)
+        aligned = [
             vb for vb in raw_vol_bars if abs((vb[1] + vb[3]) - vol_base) <= base_tol
         ]
+        if aligned:
+            med_vw = round(float(np.median([vb[2] for vb in aligned])), 1)
+            for vx, vy, vw, vh, vhex in sorted(aligned, key=lambda b: b[0]):
+                cx_v = vx + vw / 2.0
+                snapped_h = max(float(min_vol_h), vol_base - vy)
+                vol_bars.append((cx_v - med_vw / 2.0, vy, med_vw, snapped_h, vhex))
 
-    # Detect horizontal dashed price line (colored OR light gray/white dashed line
-    # spanning the upper/mid candle zone above the volume band).
+    # Detect horizontal dashed current-price line: check BOTH colored dashed lines
+    # AND crisp neutral light-gray/white dashed lines (e.g. BTC/USD 98,410.50).
     price_line: Optional[tuple[float, str]] = None
-    price_y_limit = int(h * 0.74)
-    for mask_col in (green_all, red_all):
+    price_y_limit = min(vol_top - 4, int(h * 0.78))
+    p_step = max(2, min(4, int(round(h / 120.0))))
+    neutral_ridge = np.zeros((h, w), dtype=bool)
+    if h > p_step * 2 + 2:
+        du = np.linalg.norm(rgb[p_step:-p_step] - rgb[: -2 * p_step], axis=2)
+        dd = np.linalg.norm(rgb[p_step:-p_step] - rgb[2 * p_step :], axis=2)
+        # Current-price dashed line is distinctly brighter/higher-contrast than regular gridlines
+        neutral_ridge[p_step:-p_step] = (
+            (np.minimum(du, dd) >= 18.0) & non_fg[p_step:-p_step]
+        )
+    for mask_col in (neutral_ridge, green_all, red_all):
         row_cov = np.mean(mask_col[:price_y_limit, :], axis=1)
-        cand_rows = np.nonzero((row_cov >= 0.14) & (row_cov <= 0.72))[0]
+        cand_rows = np.nonzero((row_cov >= 0.12) & (row_cov <= 0.72))[0]
+        best_pl: Optional[tuple[float, float, str]] = None
         for r in cand_rows.tolist():
             on_1d = mask_col[r, :].astype(np.int8)
             transitions = int(np.count_nonzero(np.diff(on_1d) == 1))
@@ -1258,15 +1439,22 @@ def vectorize_candlestick_chart(
             if (
                 transitions >= 8
                 and xs_on.size >= 16
-                and (int(xs_on[-1]) - int(xs_on[0])) >= int(w * 0.55)
+                and (int(xs_on[-1]) - int(xs_on[0])) >= int(w * 0.50)
             ):
-                med = np.median(rgb[r, xs_on], axis=0)
-                price_line = (
-                    float(r),
-                    rgb_to_hex(int(med[0]), int(med[1]), int(med[2])),
-                )
-                break
-        if price_line is not None:
+                pxs = rgb[r, xs_on]
+                p_dists = np.linalg.norm(pxs - bg, axis=1)
+                p80 = float(np.percentile(p_dists, 80))
+                bright_px = pxs[p_dists >= p80]
+                med = np.median(bright_px if bright_px.size > 0 else pxs, axis=0)
+                score = float(np.linalg.norm(med - bg)) * float(transitions)
+                if best_pl is None or score > best_pl[0]:
+                    best_pl = (
+                        score,
+                        float(r),
+                        rgb_to_hex(int(med[0]), int(med[1]), int(med[2])),
+                    )
+        if best_pl is not None:
+            price_line = (best_pl[1], best_pl[2])
             break
 
     # Trace moving-average overlay polyline with median jump-outlier filtering
@@ -1303,14 +1491,15 @@ def vectorize_candlestick_chart(
             uni_ys = np.interp(uni_xs, raw_xs, raw_ys).astype(np.float32)
             if grid_n >= 5:
                 k = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
-                padded_y = np.pad(uni_ys, (2, 2), mode="edge")
-                uni_ys = np.convolve(padded_y, k, mode="valid").astype(np.float32)
+                for _ in range(2):
+                    padded_y = np.pad(uni_ys, (2, 2), mode="edge")
+                    uni_ys = np.convolve(padded_y, k, mode="valid").astype(np.float32)
             smooth_pts = np.stack([uni_xs, uni_ys], axis=1)
             approx = cv2.approxPolyDP(
-                smooth_pts.reshape(-1, 1, 2), max(1.6, 1.5 * dpi_scale), False
+                smooth_pts.reshape(-1, 1, 2), max(1.0, 0.85 * dpi_scale), False
             ).reshape(-1, 2)
             if len(approx) >= 2:
-                ma_d = _open_points_to_smooth_svg_path(approx, tension=0.24)
+                ma_d = _open_points_to_smooth_svg_path(approx)
                 ma_sw = max(2.0, round(2.2 * dpi_scale, 1))
                 ma_svg = (
                     f'<path d="{ma_d}" fill="none" stroke="{ma_hex}" '
@@ -1392,13 +1581,19 @@ def vectorize_timeline_connector(
     if int(np.count_nonzero(accent)) < 16:
         return None
 
-    # Peak bright core (top 30% distance+chroma) isolates the crisp stem + inner circles
+    # Peak bright core (top 18% of distance+chroma, >= 68% of peak score)
+    # isolates ONLY the crisp inner circles + thin stem, excluding soft glow halos.
     scores = dist + 0.8 * chroma
     a_scores = scores[accent]
-    core_thresh = float(np.percentile(a_scores, 65))
+    peak_score = float(np.percentile(a_scores, 98))
+    core_thresh = max(float(np.percentile(a_scores, 82)), peak_score * 0.68)
     core = accent & (scores >= core_thresh)
     ys, xs = np.nonzero(core)
-    if ys.size < 10:
+    if ys.size < 8:
+        core_thresh = float(np.percentile(a_scores, 72))
+        core = accent & (scores >= core_thresh)
+        ys, xs = np.nonzero(core)
+    if ys.size < 8:
         return None
 
     accent_rgb = np.median(rgb[core], axis=0)
@@ -1407,10 +1602,11 @@ def vectorize_timeline_connector(
     cx = float(np.median(xs))
     y_top_edge = float(ys.min())
     y_bot_edge = float(ys.max())
-    if y_bot_edge - y_top_edge < 14.0:
+    span_core = y_bot_edge - y_top_edge
+    if span_core < 14.0:
         return None
 
-    # Measure row widths of core pixels to distinguish circular end-nodes from stem
+    # Measure row widths of crisp core pixels to distinguish end-nodes from stem
     row_widths: list[tuple[int, float]] = []
     for y in range(int(y_top_edge), int(y_bot_edge) + 1):
         rxs = np.nonzero(core[y])[0]
@@ -1419,22 +1615,30 @@ def vectorize_timeline_connector(
 
     if not row_widths:
         return None
-    mid_ws = [rw for y, rw in row_widths if y_top_edge + 0.30 * (y_bot_edge - y_top_edge) <= y <= y_bot_edge - 0.30 * (y_bot_edge - y_top_edge)]
-    stem_w = max(2.0, min(8.0, float(np.median(mid_ws)) if mid_ws else 3.0))
+    mid_ws = [
+        rw
+        for y, rw in row_widths
+        if y_top_edge + 0.32 * span_core <= y <= y_bot_edge - 0.32 * span_core
+    ]
+    stem_w = max(2.0, min(5.5, float(np.median(mid_ws)) if mid_ws else 3.0))
 
-    top_ws = [rw for y, rw in row_widths if y <= y_top_edge + 0.32 * (y_bot_edge - y_top_edge)]
-    bot_ws = [rw for y, rw in row_widths if y >= y_bot_edge - 0.32 * (y_bot_edge - y_top_edge)]
-    dot_d = max(stem_w * 2.0, min(float(w) * 0.55, float(max(top_ws + bot_ws)) if (top_ws or bot_ws) else stem_w * 2.5))
+    top_ws = [rw for y, rw in row_widths if y <= y_top_edge + 0.26 * span_core]
+    bot_ws = [rw for y, rw in row_widths if y >= y_bot_edge - 0.26 * span_core]
+    raw_dot_d = float(np.percentile(top_ws + bot_ws, 85)) if (top_ws or bot_ws) else stem_w * 2.5
+    # Cap dot diameter and glow radius proportionally to connector length so the
+    # two glowing endpoints never collide into a thick peanut/hourglass blob.
+    dot_d = max(stem_w * 2.2, min(raw_dot_d, span_core * 0.26, float(w) * 0.34))
     dot_r = round(max(3.5, dot_d / 2.0), 1)
     cy_top = round(y_top_edge + dot_r, 1)
     cy_bot = round(y_bot_edge - dot_r, 1)
-    glow_r = round(min(float(w) * 0.48, dot_r * 1.95), 1)
+    center_dist = max(8.0, cy_bot - cy_top)
+    glow_r = round(min(float(w) * 0.44, dot_r * 2.05, center_dist * 0.34), 1)
 
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
         f'viewBox="0 0 {w} {h}">'
-        f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy_top)}" r="{_format_coord(glow_r)}" fill="{accent_hex}" opacity="0.25"/>'
-        f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy_bot)}" r="{_format_coord(glow_r)}" fill="{accent_hex}" opacity="0.25"/>'
+        f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy_top)}" r="{_format_coord(glow_r)}" fill="{accent_hex}" opacity="0.22"/>'
+        f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy_bot)}" r="{_format_coord(glow_r)}" fill="{accent_hex}" opacity="0.22"/>'
         f'<line x1="{_format_coord(cx)}" y1="{_format_coord(cy_top)}" x2="{_format_coord(cx)}" y2="{_format_coord(cy_bot)}" '
         f'stroke="{accent_hex}" stroke-width="{_format_coord(stem_w)}" stroke-linecap="round"/>'
         f'<circle cx="{_format_coord(cx)}" cy="{_format_coord(cy_top)}" r="{_format_coord(dot_r)}" fill="{accent_hex}"/>'

@@ -307,7 +307,11 @@ def test_compiler_syncs_button_symbol_label_and_vertical_column_fonts() -> None:
     plus_node = find_by_id(doc["root"], "txt-plus")
     label_node = find_by_id(doc["root"], "txt-label")
     assert plus_node is not None and label_node is not None
-    assert plus_node["fontSize"] == label_node["fontSize"]
+    # Standalone '+' inside a CTA button is upgraded to a crisp SVG vector icon
+    # sized proportionally to the button label's cap height.
+    assert plus_node["type"] == "VECTOR"
+    assert "<line" in plus_node.get("svgPath", "")
+    assert plus_node["bounds"]["height"] >= label_node["fontSize"] * 0.72
 
     a1 = find_by_id(doc["root"], "amt-1")
     a2 = find_by_id(doc["root"], "amt-2")

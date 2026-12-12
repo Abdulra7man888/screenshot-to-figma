@@ -54,6 +54,150 @@ def compute_auto_layout_coverage(document: dict[str, Any]) -> tuple[float, int, 
     return coverage, multi_child, auto_layout
 
 
+def _make_plus_icon_node(
+    orig: dict[str, Any],
+    label_font_size: float,
+) -> dict[str, Any]:
+    """
+    Replace a small standalone '+' OCR TEXT node inside a CTA button (e.g.
+    '+ New Rule', '+ Create Project') with a crisp editable SVG plus icon sized
+    to match the label's cap height (~0.78 * fontSize).
+    """
+    ob = orig["bounds"]
+    icon_dim = round(max(float(ob["height"]), float(ob["width"]), label_font_size * 0.78), 2)
+    cx = float(ob["x"]) + float(ob["width"]) / 2.0
+    cy = float(ob["y"]) + float(ob["height"]) / 2.0
+    nx = round(cx - icon_dim / 2.0, 2)
+    ny = round(cy - icon_dim / 2.0, 2)
+    color = str(orig.get("color") or "#FFFFFF")
+    sw = round(max(1.5, icon_dim * 0.13), 2)
+    pad = round(icon_dim * 0.16, 2)
+    mid = round(icon_dim / 2.0, 2)
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{icon_dim:g}" height="{icon_dim:g}" '
+        f'viewBox="0 0 {icon_dim:g} {icon_dim:g}">'
+        f'<line x1="{mid:g}" y1="{pad:g}" x2="{mid:g}" y2="{icon_dim - pad:g}" '
+        f'stroke="{color}" stroke-width="{sw:g}" stroke-linecap="round"/>'
+        f'<line x1="{pad:g}" y1="{mid:g}" x2="{icon_dim - pad:g}" y2="{mid:g}" '
+        f'stroke="{color}" stroke-width="{sw:g}" stroke-linecap="round"/>'
+        f"</svg>"
+    )
+    return {
+        "id": orig["id"],
+        "name": "plus",
+        "type": "VECTOR",
+        "bounds": {"x": nx, "y": ny, "width": icon_dim, "height": icon_dim},
+        "visible": True,
+        "opacity": 1.0,
+        "iconLibrary": "lucide",
+        "iconName": "plus",
+        "color": color,
+        "svgPath": svg,
+    }
+
+
+def _harmonize_sibling_card_typography(children: list[dict[str, Any]]) -> None:
+    """
+    When a container holds 2+ similarly-sized sibling card FRAMEs (e.g.
+    Category Budgets cards on Analytics or 4 KPI cards on PulseAI), harmonize
+    fontSize, fontWeight, and fontFamily across text nodes sitting at the same
+    relative (x, y) role inside each card.
+    """
+    cards = [
+        c
+        for c in children
+        if c.get("type") == "FRAME"
+        and c.get("bounds")
+        and float(c["bounds"].get("width", 0)) >= 120.0
+        and float(c["bounds"].get("height", 0)) >= 60.0
+    ]
+    if len(cards) < 2:
+        return
+
+    # Group cards with closely matching dimensions (±18%)
+    groups: list[list[dict[str, Any]]] = []
+    for card in cards:
+        cw = float(card["bounds"]["width"])
+        ch = float(card["bounds"]["height"])
+        placed = False
+        for grp in groups:
+            rw = float(grp[0]["bounds"]["width"])
+            rh = float(grp[0]["bounds"]["height"])
+            if abs(cw - rw) / max(rw, 1.0) <= 0.18 and abs(ch - rh) / max(rh, 1.0) <= 0.18:
+                grp.append(card)
+                placed = True
+                break
+        if not placed:
+            groups.append([card])
+
+    def _collect_rel_texts(
+        node: dict[str, Any], card_x: float, card_y: float, card_w: float, card_h: float
+    ) -> list[tuple[float, float, dict[str, Any]]]:
+        out: list[tuple[float, float, dict[str, Any]]] = []
+        for ch in node.get("children") or []:
+            if not isinstance(ch, dict):
+                continue
+            if ch.get("type") == "TEXT" and ch.get("bounds"):
+                tb = ch["bounds"]
+                rx = (float(tb["x"]) - card_x) / max(card_w, 1.0)
+                ry = (float(tb["y"]) - card_y) / max(card_h, 1.0)
+                out.append((rx, ry, ch))
+            elif ch.get("type") == "FRAME":
+                out.extend(_collect_rel_texts(ch, card_x, card_y, card_w, card_h))
+        return out
+
+    for grp in groups:
+        if len(grp) < 2:
+            continue
+        card_texts = [
+            _collect_rel_texts(
+                c,
+                float(c["bounds"]["x"]),
+                float(c["bounds"]["y"]),
+                float(c["bounds"]["width"]),
+                float(c["bounds"]["height"]),
+            )
+            for c in grp
+        ]
+        # Cluster texts across distinct cards that occupy the same relative slot
+        # (within Δrx <= 0.12, Δry <= 0.14)
+        used: set[tuple[int, int]] = set()
+        for ci, items in enumerate(card_texts):
+            for ti, (rx, ry, tnode) in enumerate(items):
+                if (ci, ti) in used:
+                    continue
+                slot = [tnode]
+                used.add((ci, ti))
+                for cj in range(ci + 1, len(card_texts)):
+                    best_j = None
+                    best_d = 1e9
+                    for tj, (rx2, ry2, t2) in enumerate(card_texts[cj]):
+                        if (cj, tj) in used:
+                            continue
+                        if abs(rx - rx2) <= 0.12 and abs(ry - ry2) <= 0.14:
+                            d = abs(rx - rx2) + abs(ry - ry2)
+                            if d < best_d:
+                                best_d = d
+                                best_j = (tj, t2)
+                    if best_j is not None:
+                        used.add((cj, best_j[0]))
+                        slot.append(best_j[1])
+                if len(slot) < 2:
+                    continue
+                sizes = [float(n.get("fontSize", 14.0)) for n in slot]
+                if min(sizes) > 0 and (max(sizes) / min(sizes)) <= 1.65:
+                    snapped_fs = round(float(median(sizes)) * 2.0) / 2.0
+                    for n in slot:
+                        n["fontSize"] = snapped_fs
+                weights = [int(n.get("fontWeight") or 400) for n in slot]
+                target_w = max(400, min(700, int(round(float(median(weights)) / 100.0) * 100)))
+                fams = [str(n.get("fontFamily", "Inter")) for n in slot]
+                target_fam = max(set(fams), key=fams.count)
+                for n in slot:
+                    n["fontWeight"] = target_w
+                    n["fontFamily"] = target_fam
+
+
 def _normalize_sibling_row_font_sizes(
     children: list[dict[str, Any]],
     parent_bounds: Optional[dict[str, Any]] = None,
@@ -61,28 +205,39 @@ def _normalize_sibling_row_font_sizes(
     """
     Snap horizontally aligned sibling TEXT labels (table headers, tab-bar
     labels, action labels, numpad rows, AND 2-item button '+ Label' pairs) to
-    a consistent median fontSize, and harmonize vertically stacked sibling
-    columns (e.g. legend labels and right-aligned currency amounts).
+    a consistent median fontSize & fontWeight, convert standalone button '+'
+    glyphs into crisp sized SVG plus vectors, harmonize vertically stacked
+    sibling columns, and harmonize sibling cards' typography.
     """
+    _harmonize_sibling_card_typography(children)
+
     text_nodes = [c for c in children if c.get("type") == "TEXT" and c.get("bounds")]
     if len(text_nodes) < 2:
         return
 
-    # 1. Compact button 2-item symbol + label sync (e.g. "+" + "New Rule")
+    # 1. Compact button 2-item symbol + label sync (e.g. "+" + "New Rule" / "Create Project")
     if len(text_nodes) == 2 and parent_bounds is not None:
         pw = float(parent_bounds.get("width", 0.0))
         ph = float(parent_bounds.get("height", 0.0))
-        if pw <= 520.0 and ph <= 130.0:
+        if pw <= 520.0 and ph <= 150.0:
             a, b = text_nodes[0], text_nodes[1]
             ac = str(a.get("characters", "")).strip()
             bc = str(b.get("characters", "")).strip()
             cy_a = float(a["bounds"]["y"]) + float(a["bounds"]["height"]) / 2.0
             cy_b = float(b["bounds"]["y"]) + float(b["bounds"]["height"]) / 2.0
-            if abs(cy_a - cy_b) <= max(float(a["bounds"]["height"]), float(b["bounds"]["height"])) * 0.65:
-                if len(ac) == 1 and ac in ("+", "-", "×", "→", "←") and len(bc) >= 2:
+            if abs(cy_a - cy_b) <= max(float(a["bounds"]["height"]), float(b["bounds"]["height"])) * 0.75:
+                if ac == "+" and len(bc) >= 2:
+                    idx_a = children.index(a)
+                    children[idx_a] = _make_plus_icon_node(a, float(b.get("fontSize", 14.0)))
+                    return
+                if bc == "+" and len(ac) >= 2:
+                    idx_b = children.index(b)
+                    children[idx_b] = _make_plus_icon_node(b, float(a.get("fontSize", 14.0)))
+                    return
+                if len(ac) == 1 and ac in ("-", "×", "→", "←") and len(bc) >= 2:
                     a["fontSize"] = b.get("fontSize", a.get("fontSize", 14.0))
                     a["fontWeight"] = b.get("fontWeight", a.get("fontWeight", 600))
-                elif len(bc) == 1 and bc in ("+", "-", "×", "→", "←") and len(ac) >= 2:
+                elif len(bc) == 1 and bc in ("-", "×", "→", "←") and len(ac) >= 2:
                     b["fontSize"] = a.get("fontSize", b.get("fontSize", 14.0))
                     b["fontWeight"] = a.get("fontWeight", b.get("fontWeight", 600))
 
@@ -116,8 +271,17 @@ def _normalize_sibling_row_font_sizes(
             max_ratio = 1.9 if all_short_keys else 1.5
             if min_s > 0 and (max_s / min_s) <= max_ratio:
                 snapped = round(float(median(sizes)) * 2.0) / 2.0
+                weights = [int(n.get("fontWeight") or 400) for n in row]
+                target_w = max(400, min(700, int(round(float(median(weights)) / 100.0) * 100)))
+                cys = [float(n["bounds"]["y"]) + float(n["bounds"]["height"]) / 2.0 for n in row]
+                med_cy = float(median(cys))
                 for n in row:
                     n["fontSize"] = snapped
+                    n["fontWeight"] = target_w
+                    nb = n["bounds"]
+                    cur_cy = float(nb["y"]) + float(nb["height"]) / 2.0
+                    if abs(cur_cy - med_cy) <= max(8.0, float(nb["height"]) * 0.35):
+                        nb["y"] = round(med_cy - float(nb["height"]) / 2.0, 2)
 
     # 3. Vertically stacked sibling columns (3+ items sharing left OR right edge,
     #    e.g. legend labels Housing/Food/Travel/Software or right-aligned $1,798/$1,027/$813/$642).
@@ -149,7 +313,6 @@ def _normalize_sibling_row_font_sizes(
             for col in cols:
                 if len(col) < 3:
                     continue
-                # Ensure distinct vertical rows (not colliding)
                 col_sorted = sorted(col, key=lambda n: float(n["bounds"]["y"]))
                 if any(
                     float(col_sorted[i + 1]["bounds"]["y"])
@@ -161,9 +324,12 @@ def _normalize_sibling_row_font_sizes(
                 min_s, max_s = min(sizes), max(sizes)
                 if min_s > 0 and (max_s / min_s) <= 1.55:
                     snapped = round(float(median(sizes)) * 2.0) / 2.0
+                    weights = [int(n.get("fontWeight") or 400) for n in col_sorted]
+                    target_w = max(400, min(700, int(round(float(median(weights)) / 100.0) * 100)))
                     for n in col_sorted:
                         n["fontSize"] = snapped
-                # Harmonize right-aligned numeric/currency column fontFamily & weight
+                        n["fontWeight"] = target_w
+                # Harmonize right-aligned numeric/currency column fontFamily
                 if edge_mode == "right" and all(
                     any(ch.isdigit() for ch in str(n.get("characters", "")))
                     for n in col_sorted
@@ -173,11 +339,8 @@ def _normalize_sibling_row_font_sizes(
                         target_fam = "JetBrains Mono"
                     else:
                         target_fam = max(set(fams), key=fams.count)
-                    weights = [int(n.get("fontWeight") or 400) for n in col_sorted]
-                    target_w = int(round(float(median(weights)) / 100.0) * 100)
                     for n in col_sorted:
                         n["fontFamily"] = target_fam
-                        n["fontWeight"] = max(400, min(700, target_w))
 
 
 class IRCompiler:
@@ -233,33 +396,34 @@ class IRCompiler:
                 el = node.element
                 characters = el.text if el and el.text is not None else ""
                 stripped = characters.strip()
-                has_descenders = any(ch in stripped for ch in "gjpqy")
-                digit_or_upper = sum(
-                    1 for ch in stripped if ch.isdigit() or ch.isupper()
-                )
-                is_cap_numeric = (
-                    len(stripped) >= 2
-                    and not has_descenders
-                    and (digit_or_upper / max(len(stripped), 1)) >= 0.45
-                )
-                # Tight OCR boxes around descender-free digits/amounts (e.g.
-                # '1,500.00', '$148,920.45', '$1,240') span cap-height only (~0.84x).
-                height_factor = 0.84 if is_cap_numeric else 0.72
-                height_based = node.bounds.height * height_factor
-                if (
-                    "\n" not in characters
-                    and len(stripped) >= 3
-                    and node.bounds.width > 0
-                ):
-                    is_mono_hint = bool(
-                        el and el.font_family_hint and "mono" in el.font_family_hint.lower()
-                    )
-                    char_advance = 0.58 if is_mono_hint else 0.52
-                    width_cap = node.bounds.width / max(len(stripped) * char_advance, 1.0)
-                    raw_font_size = min(height_based, width_cap)
+                if el and el.font_size_hint is not None:
+                    font_size = round(max(10.0, min(140.0, float(el.font_size_hint))), 2)
                 else:
-                    raw_font_size = height_based
-                font_size = round(max(10.0, min(140.0, raw_font_size)), 2)
+                    has_descenders = any(ch in stripped for ch in "gjpqy")
+                    digit_or_upper = sum(
+                        1 for ch in stripped if ch.isdigit() or ch.isupper()
+                    )
+                    is_cap_numeric = (
+                        len(stripped) >= 1
+                        and not has_descenders
+                        and (digit_or_upper / max(len(stripped), 1)) >= 0.45
+                    )
+                    height_factor = 0.88 if (len(stripped) == 1 and is_cap_numeric) else (0.84 if is_cap_numeric else 0.72)
+                    height_based = node.bounds.height * height_factor
+                    if (
+                        "\n" not in characters
+                        and len(stripped) >= 3
+                        and node.bounds.width > 0
+                    ):
+                        is_mono_hint = bool(
+                            el and el.font_family_hint and "mono" in el.font_family_hint.lower()
+                        )
+                        char_advance = 0.58 if is_mono_hint else 0.52
+                        width_cap = node.bounds.width / max(len(stripped) * char_advance, 1.0)
+                        raw_font_size = min(height_based, width_cap)
+                    else:
+                        raw_font_size = height_based
+                    font_size = round(max(10.0, min(140.0, raw_font_size)), 2)
                 is_single_line = (
                     "\n" not in characters
                     and node.bounds.height <= font_size * 2.2

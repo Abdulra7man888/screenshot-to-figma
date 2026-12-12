@@ -37,10 +37,39 @@ def _rgb_to_hex(rgb: np.ndarray) -> str:
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
-def _sample_patch_interior_hex(image: Image.Image, bounds: dict[str, float]) -> str:
+def _sample_mode_rgb(pixels: np.ndarray) -> np.ndarray:
+    """3D quantized RGB histogram mode refined by ±10 RGB median."""
+    if pixels.shape[0] == 0:
+        return np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    if pixels.shape[0] < 16:
+        return np.median(pixels, axis=0)
+    q = np.clip((pixels // 4).astype(np.int32), 0, 63)
+    packed = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    vals, counts = np.unique(packed, return_counts=True)
+    top_val = int(vals[int(np.argmax(counts))])
+    peak = np.array(
+        [
+            (top_val // 4096) * 4 + 2,
+            ((top_val // 64) % 64) * 4 + 2,
+            (top_val % 64) * 4 + 2,
+        ],
+        dtype=np.float32,
+    )
+    near = pixels[np.linalg.norm(pixels - peak, axis=1) <= 10.0]
+    if near.shape[0] >= 4:
+        return np.median(near, axis=0)
+    return np.median(pixels, axis=0)
+
+
+def _sample_patch_interior_hex(
+    image: Image.Image,
+    bounds: dict[str, float],
+    child_boxes: Optional[list[tuple[float, float, float, float]]] = None,
+) -> str:
     """
-    Sample a frame's interior surface fill color without letting a 1-2px outer
-    border stroke or drop shadow pollute the fill.
+    Sample a frame's true interior surface fill color via child-masked 3D RGB
+    histogram mode so borders, drop shadows, text, and child cards never
+    pollute or overwrite the real background surface hex.
     """
     img_w, img_h = image.size
     x1 = max(0, min(img_w - 1, int(round(float(bounds.get("x", 0))))))
@@ -56,22 +85,26 @@ def _sample_patch_interior_hex(image: Image.Image, bounds: dict[str, float]) -> 
         inset = 4
         inner = patch[inset:-inset, inset:-inset, :]
         ih, iw, _ = inner.shape
-        b = max(1, min(2, ih // 2, iw // 2))
-        ring = np.concatenate(
-            [
-                inner[:b, :, :].reshape(-1, 3),
-                inner[ih - b :, :, :].reshape(-1, 3),
-                inner[:, :b, :].reshape(-1, 3),
-                inner[:, iw - b :, :].reshape(-1, 3),
-            ],
-            axis=0,
-        )
-        return _rgb_to_hex(np.median(ring, axis=0))
+        surface = inner.reshape(-1, 3)
+        if child_boxes and ih >= 8 and iw >= 8:
+            uncovered = np.ones((ih, iw), dtype=bool)
+            ox, oy = x1 + inset, y1 + inset
+            for cx1, cy1, cx2, cy2 in child_boxes:
+                lx1 = max(0, min(iw, int(round(cx1)) - ox - 2))
+                ly1 = max(0, min(ih, int(round(cy1)) - oy - 2))
+                lx2 = max(0, min(iw, int(round(cx2)) - ox + 2))
+                ly2 = max(0, min(ih, int(round(cy2)) - oy + 2))
+                if lx2 > lx1 and ly2 > ly1:
+                    uncovered[ly1:ly2, lx1:lx2] = False
+            free_px = inner[uncovered]
+            if free_px.shape[0] >= 24:
+                surface = free_px
+        return _rgb_to_hex(_sample_mode_rgb(surface))
 
     # For thin bars / dividers / small chips, sample the interior core rather than corners
     if ph >= 4 and pw >= 4:
         core = patch[1:-1, 1:-1, :].reshape(-1, 3)
-        return _rgb_to_hex(np.median(core, axis=0))
+        return _rgb_to_hex(_sample_mode_rgb(core))
 
     return _rgb_to_hex(np.median(patch.reshape(-1, 3), axis=0))
 
@@ -111,7 +144,18 @@ def _repair_node_in_place(
             for f in (node.get("fills") or [])
         )
         if node.get("fills") and not is_circular and not has_gradient:
-            sampled_hex = _sample_patch_interior_hex(original_img, bounds or {})
+            c_boxes: list[tuple[float, float, float, float]] = []
+            for ch in node.get("children") or []:
+                if isinstance(ch, dict) and isinstance(ch.get("bounds"), dict):
+                    cb = ch["bounds"]
+                    cx = float(cb.get("x", 0.0))
+                    cy = float(cb.get("y", 0.0))
+                    c_boxes.append(
+                        (cx, cy, cx + float(cb.get("width", 0.0)), cy + float(cb.get("height", 0.0)))
+                    )
+            sampled_hex = _sample_patch_interior_hex(
+                original_img, bounds or {}, child_boxes=c_boxes
+            )
             node["fills"] = [{"type": "SOLID", "color": sampled_hex}]
         if node.get("itemSpacing") is not None and float(node["itemSpacing"]) < 0:
             node["itemSpacing"] = 0.0

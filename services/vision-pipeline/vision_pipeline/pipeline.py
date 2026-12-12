@@ -11,7 +11,7 @@ from PIL import Image
 from vision_pipeline.color_sampler import (
     sample_canvas_background,
     sample_region_colors,
-    sample_text_rich_appearance,
+    sample_text_typography,
 )
 from vision_pipeline.detector import (
     ElementDetector,
@@ -146,14 +146,21 @@ def _filter_icon_misread_ocr(
         if ascii_ratio >= 0.85 and len(stripped) <= 3 and has_cjk:
             continue
 
+        # Drop 1-3 char pure punctuation/dot hallucinations (e.g. ".." on mobile
+        # status-bar cellular signal bars) in the top status bar or overlapping icons.
+        is_pure_punct = (
+            1 <= len(stripped) <= 3
+            and all(
+                not ch.isalnum() and ch not in ("%", "$", "+", "-")
+                for ch in stripped
+            )
+        )
+        if is_pure_punct and img_height > 0 and reg.bounds.y < img_height * 0.065:
+            continue
+
         if ascii_ratio >= 0.70 and icon_boxes:
             is_cjk_noise = len(stripped) <= 2 and has_cjk
-            is_punct_noise = (
-                len(stripped) == 1
-                and not stripped.isalnum()
-                and stripped not in ("%", "$", "+", "-")
-            )
-            if is_cjk_noise or is_punct_noise:
+            if is_cjk_noise or is_pure_punct:
                 overlaps_icon = any(
                     compute_iou(reg.bounds, ib) >= 0.25
                     or containment_ratio(reg.bounds, _expand_box(ib, 3.0, 3.0)) >= 0.55
@@ -530,7 +537,7 @@ class VisionPipeline:
                 ):
                     continue
                 if (
-                    el.kind in ("CONTAINER", "BUTTON")
+                    el.kind in ("CONTAINER", "BUTTON", "ICON", "IMAGE")
                     and not encloses_tooltip_ocr
                     and any(
                         containment_ratio(el.bounds, cb) >= 0.80
@@ -621,8 +628,9 @@ class VisionPipeline:
             iou_threshold=self.nms_iou_threshold,
         )
 
-        # Drop stray empty square outline frames tightly wrapping a circular
-        # floating button/avatar (e.g. faint box behind Swap's purple ↑↓ circle).
+        # Drop stray empty square/clipped outline frames overlapping a circular
+        # floating button/avatar (e.g. faint purple wireframe box behind Swap's
+        # floating ↑↓ circle where the circle straddles two stacked cards).
         circular_nodes = [
             el
             for el in merged
@@ -639,14 +647,93 @@ class VisionPipeline:
                     and _count_ocr_centers_inside(el.bounds, ocr_regions) == 0
                     and any(
                         cn is not el
-                        and containment_ratio(cn.bounds, el.bounds) >= 0.85
-                        and el.bounds.area <= cn.bounds.area * 2.6
+                        and (
+                            (
+                                containment_ratio(cn.bounds, el.bounds) >= 0.85
+                                and el.bounds.area <= cn.bounds.area * 2.6
+                            )
+                            or (
+                                containment_ratio(el.bounds, cn.bounds) >= 0.42
+                                and el.bounds.area <= cn.bounds.area * 1.4
+                            )
+                        )
                         for cn in circular_nodes
                     )
                 ):
                     continue
                 pruned_merged.append(el)
             merged = pruned_merged
+
+        # Re-unify shredded multi-color circular flags/emblems (e.g. US flag
+        # shattered by horizontal stripes inside a currency selector pill 'USD')
+        # into a single clean circular IMAGE crop.
+        flag_drop_ids: set[str] = set()
+        flag_add: list[DetectedElement] = []
+        flag_idx = 0
+        for pill in merged:
+            if pill.kind not in ("BUTTON", "INPUT", "CONTAINER"):
+                continue
+            pw, ph = pill.bounds.width, pill.bounds.height
+            if not (24.0 * dpi_scale <= ph <= 90.0 * dpi_scale and 1.8 <= (pw / max(ph, 1.0)) <= 5.0):
+                continue
+            if _count_ocr_centers_inside(pill.bounds, ocr_regions) != 1:
+                continue
+            left_slot = BoundingBox(
+                x=pill.bounds.x,
+                y=pill.bounds.y,
+                width=min(pw * 0.42, ph * 1.15),
+                height=ph,
+            )
+            slot_frags = [
+                el
+                for el in merged
+                if el is not pill
+                and el.kind in ("CONTAINER", "ICON", "BUTTON")
+                and containment_ratio(el.bounds, left_slot) >= 0.80
+            ]
+            if len(slot_frags) < 2:
+                continue
+            fx1 = min(f.bounds.x for f in slot_frags)
+            fy1 = min(f.bounds.y for f in slot_frags)
+            fx2 = max(f.bounds.x2 for f in slot_frags)
+            fy2 = max(f.bounds.y2 for f in slot_frags)
+            fw, fh = fx2 - fx1, fy2 - fy1
+            if not (
+                ph * 0.45 <= fw <= ph * 0.92
+                and ph * 0.45 <= fh <= ph * 0.92
+                and 0.72 <= (fw / max(fh, 1.0)) <= 1.38
+            ):
+                continue
+            fpatch = _crop_patch(arr, BoundingBox(x=fx1, y=fy1, width=fw, height=fh))
+            if fpatch.size == 0:
+                continue
+            flat = fpatch.astype(np.float32).reshape(-1, 3)
+            centered = flat - np.mean(flat, axis=0, keepdims=True)
+            cov = (centered.T @ centered) / max(float(flat.shape[0]), 1.0)
+            sec_std = float(np.sqrt(max(0.0, float(np.linalg.eigvalsh(cov)[1]))))
+            if sec_std >= 14.0:
+                diam = round(max(fw, fh), 2)
+                cx_f = 0.5 * (fx1 + fx2)
+                cy_f = 0.5 * (fy1 + fy2)
+                for f in slot_frags:
+                    flag_drop_ids.add(f.id)
+                flag_add.append(
+                    DetectedElement(
+                        id=f"flag-img-{flag_idx}",
+                        kind="IMAGE",
+                        bounds=BoundingBox(
+                            x=round(cx_f - diam / 2.0, 2),
+                            y=round(cy_f - diam / 2.0, 2),
+                            width=diam,
+                            height=diam,
+                        ),
+                        confidence=0.90,
+                        corner_radius=round(diam / 2.0, 2),
+                    )
+                )
+                flag_idx += 1
+        if flag_drop_ids:
+            merged = [el for el in merged if el.id not in flag_drop_ids] + flag_add
 
         # Identify toggle switches (pill track + circular thumb, zero OCR text)
         # so we strip spurious antialiased border edges and center thumbs cleanly.
@@ -706,8 +793,8 @@ class VisionPipeline:
         colored: list[DetectedElement] = []
         for el in merged:
             if el.kind == "TEXT":
-                sampled, weight_hint, family_hint, styled_runs = (
-                    sample_text_rich_appearance(
+                sampled, weight_hint, family_hint, styled_runs, size_hint = (
+                    sample_text_typography(
                         image, el.bounds, el.text or "", full_arr=arr
                     )
                 )
@@ -716,6 +803,7 @@ class VisionPipeline:
                         update={
                             "colors": sampled,
                             "stroke_hex": None,
+                            "font_size_hint": size_hint,
                             "font_weight_hint": weight_hint,
                             "font_family_hint": family_hint,
                             "styled_runs": styled_runs,
@@ -729,13 +817,25 @@ class VisionPipeline:
                 and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
                 and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
             )
-            detect_effects = el.kind in ("CONTAINER", "BUTTON", "INPUT")
+            detect_effects = el.kind in ("CONTAINER", "BUTTON", "INPUT") and not el.id.startswith("pane-")
+            enclosed_children = (
+                [
+                    other.bounds
+                    for other in merged
+                    if other is not el
+                    and other.bounds.area < el.bounds.area * 0.88
+                    and containment_ratio(other.bounds, el.bounds) >= 0.70
+                ]
+                if (el.kind == "CONTAINER" and el.bounds.width >= 100.0 and el.bounds.height >= 60.0)
+                else []
+            )
             sampled = sample_region_colors(
                 image,
                 el.bounds,
                 is_circular=is_circular,
                 detect_effects=detect_effects,
                 full_arr=arr,
+                child_boxes=enclosed_children,
             )
             stroke = el.stroke_hex or (
                 sampled.stroke_hex

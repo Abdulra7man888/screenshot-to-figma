@@ -322,16 +322,16 @@ def infer_auto_layout(
             else "VERTICAL"
         )
         if mode == "HORIZONTAL":
-            # Compact CTA buttons & pill chips (e.g. 'IF', 'Review Swap') with
-            # a single short label roughly centered should snap to CENTER even
+            # Compact CTA buttons & pill chips (e.g. 'IF', 'Review Swap' at 3.5x retina)
+            # with a single short label roughly centered should snap to CENTER even
             # if OCR tight-box right-padding differs slightly from left-padding.
             is_centered_pill = (
-                container_bounds.height <= 145.0
+                container_bounds.height <= 200.0
                 and padding.left >= 10.0
                 and padding.right >= 10.0
                 and child.width <= container_bounds.width * 0.72
                 and abs(padding.left - padding.right)
-                <= max(18.0, container_bounds.width * 0.10)
+                <= max(24.0, container_bounds.width * 0.12)
             )
             primary = (
                 "CENTER"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 import re
 from typing import Optional
@@ -382,6 +383,7 @@ def sample_region_colors(
     is_circular: bool = False,
     detect_effects: bool = False,
     full_arr: Optional[np.ndarray] = None,
+    child_boxes: Sequence[BoundingBox] = (),
 ) -> SampledColors:
     """
     Sample dominant background color, optional border stroke hex (for bordered
@@ -427,17 +429,38 @@ def sample_region_colors(
                 )
     elif h >= 14 and w >= 14:
         inset = 5 if (h >= 28 and w >= 28) else 3
-        inner_surface = patch[inset:-inset, inset:-inset, :].reshape(-1, 3)
+        inner_patch = patch[inset:-inset, inset:-inset, :]
+        ih, iw = inner_patch.shape[:2]
+        inner_surface = inner_patch.reshape(-1, 3)
+        # Child-masked interstitial surface sampling: mask out enclosed cards,
+        # text, charts, and icons so large panes (e.g. #F9FAFC main dashboard
+        # background behind white cards) recover their exact gutter surface hex.
+        if child_boxes and ih >= 8 and iw >= 8:
+            uncovered = np.ones((ih, iw), dtype=bool)
+            ox = x1 + inset
+            oy = y1 + inset
+            for cb in child_boxes:
+                cx1 = max(0, min(iw, int(round(cb.x)) - ox - 2))
+                cy1 = max(0, min(ih, int(round(cb.y)) - oy - 2))
+                cx2 = max(0, min(iw, int(round(cb.x2)) - ox + 2))
+                cy2 = max(0, min(ih, int(round(cb.y2)) - oy + 2))
+                if cx2 > cx1 and cy2 > cy1:
+                    uncovered[cy1:cy2, cx1:cx2] = False
+            free_px = inner_patch[uncovered]
+            if free_px.shape[0] >= 24:
+                inner_surface = free_px
         bg_rgb = (
             _sample_mode_rgb(inner_surface)
             if inner_surface.size >= 16 * 3
             else np.median(_extract_inset_ring(patch, inset=4), axis=0)
         )
         # Inspect the outermost 2px border band (tolerant of ±1px box alignment).
-        # Bright white cards/tooltips often have crisp subtle #E2E8F0 borders (~12 RGB delta).
+        # Bright white cards/tooltips often have crisp subtle #E2E8F0 borders (~12 RGB delta)
+        # and dark-mode cards often have subtle #242C3B borders (~14-24 RGB delta).
         border_band = _extract_border_pixels(patch, border_px=2)
         border_dists = np.linalg.norm(border_band - bg_rgb, axis=1)
-        border_thresh = 11.0 if _luminance(bg_rgb) >= 240.0 else 18.0
+        bg_lum = _luminance(bg_rgb)
+        border_thresh = 11.0 if bg_lum >= 240.0 else (14.0 if bg_lum <= 45.0 else 18.0)
         distinct_mask = border_dists >= border_thresh
         # Exclude rounded-corner exterior bleed on pill tracks by sampling the
         # straight middle 50% of top/bottom edges when verifying a real border.
@@ -531,16 +554,110 @@ def sample_peak_text_color(
     return rgb_to_hex(int(fg_rgb[0]), int(fg_rgb[1]), int(fg_rgb[2]))
 
 
+def estimate_font_size_hint(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+    text: str,
+    box_height: float,
+    box_width: float,
+    is_mono: bool = False,
+) -> Optional[float]:
+    """
+    Estimate true CSS/Figma fontSize directly from the rendered pixel ink height
+    of glyphs in `patch`, compensating for ascenders/descenders/x-height so OCR
+    polygon padding jitter (small 12px desktop pills vs 68px retina numpad digits
+    vs 80px hero balances) never shrinks or inflates typography.
+    """
+    stripped = text.strip()
+    if not stripped or "\n" in text or patch.ndim != 3 or patch.size == 0:
+        return None
+    ph, pw = patch.shape[:2]
+    if ph < 5 or pw < 3:
+        return None
+
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = bg_rgb.astype(np.float32)
+    dist_2d = np.linalg.norm(rgb - bg, axis=2)
+
+    fg_dists = dist_2d[dist_2d >= 18.0]
+    if fg_dists.size < 4:
+        return None
+
+    peak_dist = float(np.percentile(fg_dists, 90))
+    # Use a slightly tighter threshold (50% of peak contrast) to exclude 1px
+    # anti-aliased vertical fringe pixels above cap-top and below baseline.
+    ink_mask = dist_2d >= max(24.0, peak_dist * 0.50)
+    ys, xs = np.nonzero(ink_mask)
+    if ys.size < 4:
+        return None
+
+    # Ignore isolated 1-pixel noise specks at top/bottom rows by requiring >= 2
+    # ink pixels (or >= 1 for tiny 1-char patches) on the bounding rows.
+    row_counts = np.sum(ink_mask, axis=1)
+    min_row_px = 1 if len(stripped) <= 2 or pw <= 14 else 2
+    valid_rows = np.nonzero(row_counts >= min_row_px)[0]
+    if valid_rows.size < 3:
+        valid_rows = ys
+    ink_h = float(int(valid_rows.max()) - int(valid_rows.min()) + 1)
+    ink_w = float(int(xs.max()) - int(xs.min()) + 1)
+    if ink_h < 4.0:
+        return None
+
+    # Ignore multi-line OCR crops where ink height far exceeds single-line proportion
+    if len(stripped) >= 8 and ink_h > max(box_width * 0.45, 40.0) and box_height > ink_h * 1.4:
+        return None
+
+    has_real_desc = any(ch in stripped for ch in "gjpqy")
+    has_tall = any(
+        ch.isupper() or ch.isdigit() or ch in "bdfhklt!$%&()+/?[]{}#@|"
+        for ch in stripped
+    )
+    has_light_ext = any(ch in stripped for ch in "$,;()")
+
+    if has_tall and has_real_desc:
+        ratio = 0.93
+    elif has_tall:
+        ratio = 0.78 if has_light_ext else 0.73
+    elif has_real_desc:
+        ratio = 0.75
+    elif all(not ch.isalnum() for ch in stripped):
+        ratio = 0.62
+    else:
+        # Pure x-height lowercase without ascenders or descenders (e.g. "vs", "more")
+        ratio = 0.54
+
+    # Subtract subtle sub-pixel anti-aliasing halo (~0.4px) on small desktop glyphs
+    eff_ink_h = max(4.0, ink_h - (0.4 if ink_h <= 22.0 else 0.0))
+    est = eff_ink_h / ratio
+
+    # Width sanity guard: JetBrains Mono has a fixed ~0.60em glyph advance so
+    # capping against ink_w / (len * 0.58) prevents large hero balances like
+    # '$148,920.45' from colliding with adjacent pills.
+    if len(stripped) >= 4 and ink_w > 0.0:
+        if is_mono:
+            width_guard = (ink_w / max(len(stripped) * 0.58, 1.0)) * 1.04
+        else:
+            width_guard = (ink_w / max(len(stripped) * 0.44, 1.0)) * 1.12
+        est = min(est, width_guard)
+
+    # Keep within sensible bounds relative to box height
+    lo = max(9.0, box_height * 0.44)
+    hi = min(140.0, max(box_height * 1.38, eff_ink_h * 1.45))
+    return round(float(max(lo, min(hi, est))), 2)
+
+
 def estimate_font_weight_hint(
     patch: np.ndarray,
     bg_rgb: np.ndarray,
     text_height: float,
+    text: Optional[str] = None,
+    is_mono: bool = False,
 ) -> int:
     """
     Estimate a Figma-compatible font weight hint (400, 500, 600, or 700) using
-    distance-transform stroke-width ratio (`2 * stroke_radius / cap_height`),
-    which is invariant to letter-spacing, monospace vs proportional tracking,
-    and dark vs light polarity.
+    medial-axis distance-transform stroke width normalized by true cap-height
+    (descender-invariant so 'Food & Dining' matches 'Travel' and bold monospace
+    numerals like '$148,920.45' are never under-classified as Regular).
     """
     if patch.ndim != 3 or patch.size == 0:
         return 700 if text_height >= 32.0 else (600 if text_height >= 24.0 else 400)
@@ -559,11 +676,22 @@ def estimate_font_weight_hint(
     if ys.size < 6:
         return 700 if text_height >= 32.0 else 400
 
-    cap_h = max(6.0, float(int(ys.max()) - int(ys.min()) + 1))
+    ink_h = max(6.0, float(int(ys.max()) - int(ys.min()) + 1))
+    # Normalize to equivalent cap-height so descenders ('gjpqy') never make
+    # words like "Food & Dining" or "Spending Analytics" appear 25% thinner.
+    stripped = (text or "").strip()
+    if stripped and any(ch in stripped for ch in "gjpqy"):
+        cap_h = ink_h * (0.73 / 0.93)
+    elif stripped and not any(
+        ch.isupper() or ch.isdigit() or ch in "bdfhklt!$%&()+/?[]{}#@"
+        for ch in stripped
+    ):
+        cap_h = ink_h * (0.73 / 0.54)
+    else:
+        cap_h = ink_h
 
     # Measure true stroke width via 2x-upscaled Euclidean distance transform
-    # when OpenCV is available (accurate for both wide monospace digits and
-    # tight proportional body copy at any DPI).
+    # medial-axis ridge (local 3x3 maxima = exact full stroke width in orig px).
     try:
         import cv2  # type: ignore[import-not-found]
 
@@ -574,23 +702,46 @@ def estimate_font_weight_hint(
             ].astype(np.uint8)
             * 255
         )
+        # Pad by 2px of background so border-touching glyph strokes still get
+        # accurate distance-to-background values.
+        padded_u8 = cv2.copyMakeBorder(
+            tight_u8, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0
+        )
         up = cv2.resize(
-            tight_u8,
-            (max(2, tight_u8.shape[1] * 2), max(2, tight_u8.shape[0] * 2)),
+            padded_u8,
+            (max(2, padded_u8.shape[1] * 2), max(2, padded_u8.shape[0] * 2)),
             interpolation=cv2.INTER_NEAREST,
         )
-        dt = cv2.distanceTransform(up, cv2.DIST_L2, 3)
-        dt_vals = dt[up > 0]
-        if dt_vals.size >= 8:
-            # 85th percentile of distance-transform radius corresponds to stroke
-            # centerline half-width; divide by 2 for 2x upscale -> full stroke = p85
-            stroke_px = float(np.percentile(dt_vals, 85))
-            ratio = stroke_px / cap_h
-            if ratio >= 0.145:
+        cnts, _ = cv2.findContours(up, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        perim = sum(float(cv2.arcLength(c, True)) for c in cnts)
+        area = float(np.count_nonzero(up))
+        if perim >= 8.0 and area >= 12.0:
+            # In 2x-upscaled mask: stroke_px_orig ≈ (2 * area / perim) / 2 = area / perim.
+            # Far less sensitive to 1px quantization jumps on 12-15px desktop labels
+            # than raw distance-transform maxima.
+            ap_stroke = area / perim
+            ratio = ap_stroke / max(cap_h, 6.0)
+            if is_mono:
+                if ratio >= 0.110:
+                    return 700
+                if ratio >= 0.094:
+                    return 600
+                if ratio >= 0.080:
+                    return 500
+                return 400
+            if cap_h <= 14.0:
+                if ratio >= 0.145:
+                    return 700
+                if ratio >= 0.125:
+                    return 600
+                if ratio >= 0.112:
+                    return 500
+                return 400
+            if ratio >= 0.132:
                 return 700
-            if ratio >= 0.118:
+            if ratio >= 0.116:
                 return 600
-            if ratio >= 0.098:
+            if ratio >= 0.102:
                 return 500
             return 400
     except ImportError:
@@ -757,6 +908,14 @@ def detect_monospace_font(
     if char_pitches.size < 3:
         return None
     cv = float(np.std(char_pitches) / max(float(np.mean(char_pitches)), 1e-3))
+    # In proportional sans-serif fonts (e.g. Inter Bold "$128,450"), digits have
+    # tabular pitch, but ',' and '.' are significantly narrower than digits
+    # (creating a short pitch < 0.78 * med_p). True monospace fonts give ',' and
+    # '.' the full fixed cell advance.
+    if ("," in stripped or "." in stripped) and char_pitches.size >= 4:
+        min_ratio = float(np.min(char_pitches)) / max(med_p, 1e-3)
+        if min_ratio < 0.78:
+            return None
     if cv <= 0.16:
         return "JetBrains Mono"
     return None
@@ -807,7 +966,7 @@ def sample_text_appearance(
 
     background_hex = rgb_to_hex(int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]))
     foreground_hex = sample_peak_text_color(patch, bg_rgb)
-    weight_hint = estimate_font_weight_hint(patch, bg_rgb, bounds.height)
+    weight_hint = estimate_font_weight_hint(patch, bg_rgb, bounds.height, text=text)
 
     return (
         SampledColors(
@@ -820,17 +979,19 @@ def sample_text_appearance(
     )
 
 
-def sample_text_rich_appearance(
+def sample_text_typography(
     image: Image.Image,
     bounds: BoundingBox,
     text: str,
     full_arr: Optional[np.ndarray] = None,
-) -> tuple[SampledColors, int, Optional[str], list[TextStyleRun]]:
+) -> tuple[SampledColors, int, Optional[str], list[TextStyleRun], Optional[float]]:
     """
     Full typography extractor: returns `(sampled_colors, font_weight_hint,
-    font_family_hint, styled_runs)` for mixed-color text runs & monospace detection.
+    font_family_hint, styled_runs, font_size_hint)` including exact pixel
+    ink-measured font size, medial-axis weight, monospace detection, and
+    mixed-color text runs.
     """
-    sampled, weight_hint = sample_text_appearance(
+    sampled, _ = sample_text_appearance(
         image, bounds, text=text, full_arr=full_arr
     )
     img_w, img_h = image.size
@@ -847,4 +1008,24 @@ def sample_text_rich_appearance(
     bg_rgb = _hex_to_rgb_vec(sampled.background_hex)
     styled_runs = sample_text_styled_runs(patch, bg_rgb, text, sampled.foreground_hex)
     family_hint = detect_monospace_font(patch, bg_rgb, text)
+    is_mono = bool(family_hint and "mono" in family_hint.lower())
+    weight_hint = estimate_font_weight_hint(
+        patch, bg_rgb, bounds.height, text=text, is_mono=is_mono
+    )
+    size_hint = estimate_font_size_hint(
+        patch, bg_rgb, text, bounds.height, bounds.width, is_mono=is_mono
+    )
+    return sampled, weight_hint, family_hint, styled_runs, size_hint
+
+
+def sample_text_rich_appearance(
+    image: Image.Image,
+    bounds: BoundingBox,
+    text: str,
+    full_arr: Optional[np.ndarray] = None,
+) -> tuple[SampledColors, int, Optional[str], list[TextStyleRun]]:
+    """Backward-compatible wrapper returning 4-tuple typography appearance."""
+    sampled, weight_hint, family_hint, styled_runs, _ = sample_text_typography(
+        image, bounds, text, full_arr=full_arr
+    )
     return sampled, weight_hint, family_hint, styled_runs

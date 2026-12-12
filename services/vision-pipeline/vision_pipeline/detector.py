@@ -281,10 +281,65 @@ def _estimate_corner_radius(
         return 0.0
     # For a circle of radius r, diagonal distance from corner to arc is r * (1 - 1/sqrt(2)) ≈ 0.293 * r
     estimated = diag_steps / 0.293
-    # Snap near-full circles and full pills cleanly to half their short edge
+    # Snap near-full circles and full pills cleanly to half their short edge,
+    # BUT verify all 4 corners on near-square icons/cards so rounded squares
+    # (e.g. 39x39 PulseAI logo with r=9) are NEVER falsely converted to circles.
     if estimated >= float(half_min) * 0.72:
+        aspect = float(w) / max(float(h), 1.0)
+        if 0.78 <= aspect <= 1.28:
+            d_chk = max(2, int(round(min(w, h) * 0.132)))
+            if d_chk < half_min:
+                diag_pts = [
+                    arr[y + d_chk, x + d_chk].astype(np.float32),
+                    arr[y + d_chk, x + w - 1 - d_chk].astype(np.float32),
+                    arr[y + h - 1 - d_chk, x + d_chk].astype(np.float32),
+                    arr[y + h - 1 - d_chk, x + w - 1 - d_chk].astype(np.float32),
+                ]
+                ext_corners = [
+                    arr[y, x].astype(np.float32),
+                    arr[y, x + w - 1].astype(np.float32),
+                    arr[y + h - 1, x].astype(np.float32),
+                    arr[y + h - 1, x + w - 1].astype(np.float32),
+                ]
+                circle_corner_hits = sum(
+                    1
+                    for dp, ec in zip(diag_pts, ext_corners)
+                    if float(np.linalg.norm(dp - ec)) < step_thresh
+                )
+                if circle_corner_hits < 3:
+                    # Confirmed rounded-square, NOT a true circle
+                    return float(
+                        min(max_r, max(4.0, round(min(estimated, half_min * 0.56) / 2.0) * 2.0))
+                    )
         return float(round(min(w, h) / 2.0, 2))
     return float(min(max_r, round(estimated / 2.0) * 2.0))
+
+
+def _is_solid_flat_rect(patch: np.ndarray) -> bool:
+    """
+    Return True when `patch` is a large or dark-translucent sharp-cornered
+    uniform rectangle (e.g. Order Book depth bar) rather than a small bright
+    square icon.
+    """
+    ph, pw = patch.shape[:2]
+    if ph < 20 or pw < 20:
+        return False
+    f = patch[:, :, :3].astype(np.float32)
+    inner = f[3:-3, 3:-3].reshape(-1, 3)
+    if inner.shape[0] < 16:
+        return False
+    med = np.median(inner, axis=0)
+    lum = float(0.2126 * med[0] + 0.7152 * med[1] + 0.0722 * med[2])
+    # Keep small bright square icons (e.g. 32x32 #10B981) as ICON; target
+    # translucent dark depth bars (lum <= 105) or larger solid blocks (>= 56px).
+    if max(pw, ph) < 56 and lum > 105.0:
+        return False
+    uniform = float(np.mean(np.linalg.norm(inner - med, axis=1) <= 18.0))
+    if uniform < 0.72:
+        return False
+    # All 4 outer corners match the uniform interior fill (sharp rectangle)
+    corners = np.array([f[1, 1], f[1, pw - 2], f[ph - 2, 1], f[ph - 2, pw - 2]], dtype=np.float32)
+    return float(np.mean(np.linalg.norm(corners - med, axis=1) <= 22.0)) >= 0.75
 
 
 def _classify_box(
@@ -303,9 +358,17 @@ def _classify_box(
     # Detect portrait avatars / rich photos BEFORE forcing <= 48px boxes to ICON
     if _is_high_variance_visual(patch, dpi_scale=dpi_scale) and area < canvas_area * 0.6:
         return "IMAGE"
-    if width <= icon_max and height <= icon_max and (
-        (0.6 <= aspect <= 1.65)
-        or (width <= 28.0 * dpi_scale and 0.45 <= aspect <= 2.15)
+    if (
+        width <= icon_max
+        and height <= icon_max
+        and (
+            (0.6 <= aspect <= 1.65)
+            or (width <= 28.0 * dpi_scale and 0.45 <= aspect <= 2.15)
+        )
+        and not (
+            min(width, height) >= 22.0 * dpi_scale
+            and _is_solid_flat_rect(patch)
+        )
     ):
         return "ICON"
     if (
@@ -845,7 +908,7 @@ def _refine_card_bounds(
     introduced by morphological closing so card sizes match screenshot edges.
     """
     img_h, img_w = arr.shape[:2]
-    if w < 44 or h < 28 or (w >= img_w - 2 and h >= img_h - 2):
+    if w < 16 or h < 16 or (w >= img_w - 2 and h >= img_h - 2):
         return (x, y, w, h)
 
     ext_med = _sample_exterior_ring_median(arr, x, y, w, h)
@@ -892,6 +955,284 @@ def _refine_card_bounds(
     return (x1, y1, x2 - x1, y2 - y1)
 
 
+def _snap_card_to_outer_border(
+    arr: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    dpi_scale: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """
+    When a dark-mode or subtle light-mode card's Canny contour stops 4-14px
+    short of its real rounded 1px outer border (causing missing strokes, r=0
+    corners, and stray 1px hairline dividers), walk each side outward through
+    matching interior-fill rows/cols until snapping onto the true outer border.
+    """
+    img_h, img_w = arr.shape[:2]
+    if w < int(round(100 * dpi_scale)) or h < int(round(40 * dpi_scale)):
+        return (x, y, w, h)
+    if w >= img_w - 6 and h >= img_h - 6:
+        return (x, y, w, h)
+
+    farr = arr.astype(np.float32)
+    inset = max(4, min(10, min(w, h) // 6))
+    inner = farr[y + inset : y + h - inset, x + inset : x + w - inset].reshape(-1, 3)
+    if inner.shape[0] < 32:
+        return (x, y, w, h)
+
+    # Quantized 3D mode recovers exact flat card fill even with charts/text inside
+    q = np.clip((inner // 4).astype(np.int32), 0, 63)
+    packed = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    vals, counts = np.unique(packed, return_counts=True)
+    top_v = int(vals[int(np.argmax(counts))])
+    peak = np.array(
+        [(top_v // 4096) * 4 + 2, ((top_v // 64) % 64) * 4 + 2, (top_v % 64) * 4 + 2],
+        dtype=np.float32,
+    )
+    near = inner[np.linalg.norm(inner - peak, axis=1) <= 10.0]
+    card_bg = np.median(near, axis=0) if near.shape[0] >= 8 else np.median(inner, axis=0)
+
+    max_expand = max(6, int(round(16 * dpi_scale)))
+    x1, y1, x2, y2 = x, y, x + w, y + h
+
+    def _strip_matches_card(strip: np.ndarray) -> bool:
+        # Tight <= 5.0 RGB tolerance ensures a #FFFFFF card never walks out
+        # across a #F8FAFC canvas (dist=9.1) while smoothly walking dark-mode
+        # #141821 card interiors up to their #262E3D 1px border.
+        return float(np.mean(np.linalg.norm(strip - card_bg, axis=1) <= 5.0)) >= 0.78
+
+    def _strip_is_border(strip: np.ndarray, outer_strip: np.ndarray) -> bool:
+        d_in = np.linalg.norm(strip - card_bg, axis=1)
+        d_out = np.linalg.norm(strip - outer_strip, axis=1)
+        return float(np.mean((d_in >= 11.0) & (d_out >= 11.0))) >= 0.55
+
+    # Expand TOP only if current top edge is still interior card fill (not already on a border)
+    mx1, mx2 = x1 + max(4, (x2 - x1) // 5), x2 - max(4, (x2 - x1) // 5)
+    if mx2 > mx1 + 12:
+        if _strip_matches_card(farr[y1, mx1:mx2]):
+            for _ in range(max_expand):
+                if y1 <= 2:
+                    break
+                cand = farr[y1 - 1, mx1:mx2]
+                if _strip_matches_card(cand):
+                    y1 -= 1
+                elif y1 >= 3 and _strip_is_border(cand, farr[y1 - 3, mx1:mx2]):
+                    y1 -= 1
+                    break
+                else:
+                    break
+        # Expand BOTTOM only if current bottom edge is still interior card fill
+        if _strip_matches_card(farr[y2 - 1, mx1:mx2]):
+            for _ in range(max_expand):
+                if y2 >= img_h - 2:
+                    break
+                cand = farr[y2, mx1:mx2]
+                if _strip_matches_card(cand):
+                    y2 += 1
+                elif y2 + 2 < img_h and _strip_is_border(cand, farr[y2 + 2, mx1:mx2]):
+                    y2 += 1
+                    break
+                else:
+                    break
+
+    # Expand LEFT & RIGHT only if current edge is still interior card fill
+    my1, my2 = y1 + max(4, (y2 - y1) // 5), y2 - max(4, (y2 - y1) // 5)
+    if my2 > my1 + 12:
+        if _strip_matches_card(farr[my1:my2, x1]):
+            for _ in range(max_expand):
+                if x1 <= 2:
+                    break
+                cand = farr[my1:my2, x1 - 1]
+                if _strip_matches_card(cand):
+                    x1 -= 1
+                elif x1 >= 3 and _strip_is_border(cand, farr[my1:my2, x1 - 3]):
+                    x1 -= 1
+                    break
+                else:
+                    break
+        if _strip_matches_card(farr[my1:my2, x2 - 1]):
+            for _ in range(max_expand):
+                if x2 >= img_w - 2:
+                    break
+                cand = farr[my1:my2, x2]
+                if _strip_matches_card(cand):
+                    x2 += 1
+                elif x2 + 2 < img_w and _strip_is_border(cand, farr[my1:my2, x2 + 2]):
+                    x2 += 1
+                    break
+                else:
+                    break
+
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _extract_surface_panes(
+    arr: np.ndarray,
+    dividers: list[DetectedElement],
+    canvas_bg_rgb: tuple[int, int, int],
+    dpi_scale: float = 1.0,
+) -> tuple[list[DetectedElement], Optional[float]]:
+    """
+    Partition multi-surface layouts (e.g. desktop white sidebar + white header
+    + #F9FAFC main content pane, or mobile elevated bottom action bar) along
+    structural full-span dividers so every background region keeps its true
+    surface color instead of collapsing into one uniform root fill.
+    Returns `(surface_panes, sidebar_x_divider)`.
+    """
+    img_h, img_w = arr.shape[:2]
+    farr = arr.astype(np.float32)
+    canvas_vec = np.array(canvas_bg_rgb, dtype=np.float32)
+
+    # 1. Detect a structural vertical sidebar divider (e.g. x ≈ 248 on 1440px desktop)
+    sidebar_x: Optional[float] = None
+    if img_w >= img_h * 1.1:
+        v_divs = [
+            d
+            for d in dividers
+            if d.bounds.width <= 3.0
+            and d.bounds.height >= img_h * 0.65
+            and img_w * 0.10 <= d.bounds.x <= img_w * 0.35
+        ]
+        if v_divs:
+            best_v = max(v_divs, key=lambda d: d.bounds.height)
+            sidebar_x = best_v.bounds.x + best_v.bounds.width
+        else:
+            # Also check for a full-height subtle 1px vertical step/border in 10%..35% width
+            x_lo, x_hi = int(img_w * 0.10), int(img_w * 0.35)
+            if x_hi > x_lo + 4:
+                step_v = np.max(
+                    np.abs(farr[:, x_lo + 1 : x_hi + 1] - farr[:, x_lo - 1 : x_hi - 1]),
+                    axis=2,
+                )
+                col_ratio = np.mean(step_v >= 6.0, axis=0)
+                best_c = int(np.argmax(col_ratio))
+                if float(col_ratio[best_c]) >= 0.72:
+                    sidebar_x = float(x_lo + best_c + 1)
+
+    panes: list[DetectedElement] = []
+    content_x1 = int(round(sidebar_x)) if sidebar_x is not None else 0
+    content_w = img_w - content_x1
+
+    def _pane_gutter_rgb(x1: int, y1: int, x2: int, y2: int) -> np.ndarray:
+        """Sample the 3px inner perimeter + top/bottom edge gutter of a pane."""
+        sub = farr[y1:y2, x1:x2]
+        sh, sw = sub.shape[:2]
+        if sh < 12 or sw < 12:
+            return canvas_vec
+        b = max(3, min(14, sh // 12, sw // 12))
+        gutter = np.concatenate(
+            [
+                sub[2 : 2 + b, 4:-4].reshape(-1, 3),
+                sub[sh - 2 - b : sh - 2, 4:-4].reshape(-1, 3),
+                sub[4:-4, 2 : 2 + b].reshape(-1, 3),
+                sub[4:-4, sw - 2 - b : sw - 2].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        q = np.clip((gutter // 4).astype(np.int32), 0, 63)
+        packed = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+        vals, counts = np.unique(packed, return_counts=True)
+        top_v = int(vals[int(np.argmax(counts))])
+        peak = np.array(
+            [(top_v // 4096) * 4 + 2, ((top_v // 64) % 64) * 4 + 2, (top_v % 64) * 4 + 2],
+            dtype=np.float32,
+        )
+        near = gutter[np.linalg.norm(gutter - peak, axis=1) <= 8.0]
+        return np.median(near, axis=0) if near.shape[0] >= 8 else np.median(gutter, axis=0)
+
+    # 2. Detect top header divider (within content area) and bottom action bar divider
+    top_h_divs = [
+        d
+        for d in dividers
+        if d.bounds.height <= 3.0
+        and d.bounds.width >= content_w * 0.65
+        and d.bounds.x2 >= content_x1 + content_w * 0.70
+        and img_h * 0.04 <= d.bounds.y <= img_h * 0.18
+    ]
+    header_y = (
+        int(round(max(top_h_divs, key=lambda d: d.bounds.width).bounds.y2))
+        if top_h_divs
+        else 0
+    )
+
+    if sidebar_x is not None and content_w >= 200:
+        # Check sidebar surface vs canvas
+        sb_rgb = _pane_gutter_rgb(0, 0, content_x1, img_h)
+        if float(np.linalg.norm(sb_rgb - canvas_vec)) >= 4.0:
+            panes.append(
+                DetectedElement(
+                    id="pane-sidebar",
+                    kind="CONTAINER",
+                    bounds=BoundingBox(x=0.0, y=0.0, width=float(content_x1), height=float(img_h)),
+                    confidence=0.92,
+                )
+            )
+        # Check main content pane (below header_y, right of sidebar_x)
+        main_y1 = header_y if header_y >= 24 else 0
+        main_rgb = _pane_gutter_rgb(content_x1, main_y1, img_w, img_h)
+        if float(np.linalg.norm(main_rgb - canvas_vec)) >= 4.0:
+            panes.append(
+                DetectedElement(
+                    id="pane-main",
+                    kind="CONTAINER",
+                    bounds=BoundingBox(
+                        x=float(content_x1),
+                        y=float(main_y1),
+                        width=float(content_w),
+                        height=float(img_h - main_y1),
+                    ),
+                    confidence=0.92,
+                )
+            )
+        if header_y >= 24:
+            top_rgb = _pane_gutter_rgb(content_x1, 0, img_w, header_y)
+            if float(np.linalg.norm(top_rgb - canvas_vec)) >= 4.0:
+                panes.append(
+                    DetectedElement(
+                        id="pane-topbar",
+                        kind="CONTAINER",
+                        bounds=BoundingBox(
+                            x=float(content_x1),
+                            y=0.0,
+                            width=float(content_w),
+                            height=float(header_y),
+                        ),
+                        confidence=0.92,
+                    )
+                )
+
+    # 3. Mobile elevated bottom bar (e.g. BTC/USD Buy/Sell bar or bottom nav bar)
+    if img_h > img_w * 1.3:
+        bot_divs = [
+            d
+            for d in dividers
+            if d.bounds.height <= 3.0
+            and d.bounds.width >= img_w * 0.85
+            and img_h * 0.82 <= d.bounds.y <= img_h * 0.94
+        ]
+        if bot_divs:
+            by1 = int(round(min(bot_divs, key=lambda d: d.bounds.y).bounds.y2))
+            if img_h - by1 >= int(round(48 * dpi_scale)):
+                bot_rgb = _pane_gutter_rgb(0, by1, img_w, img_h)
+                if float(np.linalg.norm(bot_rgb - canvas_vec)) >= 5.0:
+                    panes.append(
+                        DetectedElement(
+                            id="pane-bottombar",
+                            kind="CONTAINER",
+                            bounds=BoundingBox(
+                                x=0.0,
+                                y=float(by1),
+                                width=float(img_w),
+                                height=float(img_h - by1),
+                            ),
+                            confidence=0.90,
+                        )
+                    )
+
+    return panes, sidebar_x
+
+
 def _extract_grouped_micro_icons(
     arr: np.ndarray,
     dpi_scale: float,
@@ -909,7 +1250,10 @@ def _extract_grouped_micro_icons(
     k_bg = max(15, int(round(17 * dpi_scale)) | 1)
     bg_est = cv2.medianBlur(arr, min(k_bg, 51))
     diff = np.linalg.norm(arr.astype(np.float32) - bg_est.astype(np.float32), axis=2)
-    fg = (diff >= 26.0).astype(np.uint8) * 255
+    # Use a slightly lower contrast gate on 1x desktop UIs so subtle #94A3B8
+    # icons (search magnifier, calendar, dropdown chevrons, sort ↕, ⋮ menu) are caught.
+    fg_thresh = 18.0 if dpi_scale <= 1.25 else 24.0
+    fg = (diff >= fg_thresh).astype(np.uint8) * 255
     # Capture dimmer status-bar signal bars (e.g. dimmed modal backdrop on Swap)
     if img_h > img_w * 1.4:
         sb_h = max(16, int(img_h * 0.055))
@@ -932,13 +1276,13 @@ def _extract_grouped_micro_icons(
     if int(np.count_nonzero(small_mask)) == 0:
         return []
 
-    gap_x = max(9, int(round(8 * dpi_scale)) | 1)
+    gap_x = max(7, int(round(7 * dpi_scale)) | 1)
     gap_y = max(5, int(round(5 * dpi_scale)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_x, gap_y))
     grouped = cv2.dilate(small_mask, kernel, iterations=1)
 
     g_num, _, g_stats, _ = cv2.connectedComponentsWithStats(grouped)
-    min_icon = max(10, int(round(10 * dpi_scale)))
+    min_icon = max(7, int(round(8 * dpi_scale)))
     max_icon = max(38, int(round(38 * dpi_scale)))
     pad_x = gap_x // 2
     pad_y = gap_y // 2
@@ -957,7 +1301,7 @@ def _extract_grouped_micro_icons(
         if not (min_icon <= gw <= max_icon and min_icon <= gh <= max_icon):
             continue
         aspect = gw / max(float(gh), 1.0)
-        if not (0.5 <= aspect <= 2.0):
+        if not (0.28 <= aspect <= 2.2):
             continue
 
         # Must contain multiple stroke pixels (avoid random 1-dot noise)
@@ -1358,6 +1702,7 @@ class OpenCVContourDetector(ElementDetector):
 
             x, y, w, h = _trim_canvas_bleed(arr, x, y, w, h, canvas_bg_rgb)
             x, y, w, h = _refine_card_bounds(arr, x, y, w, h)
+            x, y, w, h = _snap_card_to_outer_border(arr, x, y, w, h, dpi_scale=dpi_scale)
             if w < self.min_width or h < self.min_height:
                 continue
 
@@ -1476,9 +1821,39 @@ class OpenCVContourDetector(ElementDetector):
                 elements.append(conn)
                 existing_boxes.append(conn.bounds)
 
+        # Partition multi-surface layouts (e.g. desktop sidebar + main content
+        # background pane, or mobile elevated bottom action bar) and suppress
+        # giant false contour boxes that illegally bridge across a sidebar seam.
+        surface_panes, sidebar_x = _extract_surface_panes(
+            arr, dividers, canvas_bg_rgb, dpi_scale=dpi_scale
+        )
+        if sidebar_x is not None:
+            elements = [
+                el
+                for el in elements
+                if not (
+                    el.kind == "CONTAINER"
+                    and el.bounds.x < sidebar_x - 20.0
+                    and el.bounds.x2 > sidebar_x + 80.0
+                    and el.bounds.height >= img_h * 0.45
+                )
+            ]
+        for pane in surface_panes:
+            # Skip if an identical-bounds container already exists
+            if not any(
+                abs(el.bounds.x - pane.bounds.x) <= 12.0
+                and abs(el.bounds.y - pane.bounds.y) <= 12.0
+                and abs(el.bounds.width - pane.bounds.width) <= 24.0
+                and abs(el.bounds.height - pane.bounds.height) <= 24.0
+                for el in elements
+            ):
+                elements.insert(0, pane)
+                existing_boxes.append(pane.bounds)
+
         # Keep divider lines that are not redundant perimeter borders of detected boxes
+        div_tol = max(4.0, round(4.5 * dpi_scale, 1))
         for div in dividers:
-            if not _divider_on_box_perimeter(div.bounds, existing_boxes):
+            if not _divider_on_box_perimeter(div.bounds, existing_boxes, tol=div_tol):
                 elements.append(div)
 
         return elements

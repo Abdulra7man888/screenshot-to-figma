@@ -90,7 +90,9 @@ class DetectedElement(BaseModel):
     corner_radius: Optional[float] = Field(default=None, ge=0.0)
     svg_path: Optional[str] = None
     icon_name: Optional[str] = None
+    font_size_hint: Optional[float] = Field(default=None, gt=0.0)
     font_weight_hint: Optional[int] = Field(default=None, ge=100, le=900)
+    font_size_hint: Optional[float] = Field(default=None, gt=0.0)
     font_family_hint: Optional[str] = None
     styled_runs: list[TextStyleRun] = Field(default_factory=list)
     parent_id: Optional[str] = None

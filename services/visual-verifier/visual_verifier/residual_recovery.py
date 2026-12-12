@@ -264,24 +264,34 @@ def _recover_missing_icon_circles(
     idx_counter = 0
 
     for node, parent in all_pairs:
-        if node.get("type") != "VECTOR" or parent is None:
+        ntype = node.get("type")
+        is_single_glyph_text = (
+            ntype == "TEXT"
+            and len(str(node.get("characters") or "").strip()) == 1
+        )
+        if (ntype != "VECTOR" and not is_single_glyph_text) or parent is None:
             continue
         ix1, iy1, ix2, iy2 = _node_box(node)
         iw, ih = ix2 - ix1, iy2 - iy1
         icon_dim = max(iw, ih)
-        if icon_dim < 12 or icon_dim > 64 * dpi_scale:
+        if icon_dim < 10 or icon_dim > 64 * dpi_scale:
             continue
-        if not (0.55 <= (iw / max(ih, 1.0)) <= 1.85):
+        if not (0.40 <= (iw / max(ih, 1.0)) <= 2.1):
             continue
 
         px1, py1, px2, py2 = _node_box(parent)
         p_area = max(1.0, (px2 - px1) * (py2 - py1))
-        if p_area < (icon_dim * icon_dim) * 8.0:
+        min_parent_mult = 2.5 if is_single_glyph_text else 8.0
+        if p_area < (icon_dim * icon_dim) * min_parent_mult:
             continue
 
         cx = 0.5 * (ix1 + ix2)
         cy = 0.5 * (iy1 + iy2)
-        r_start = max(int(round(icon_dim * 0.58)), 6)
+        r_start = (
+            max(int(round(icon_dim * 0.42)), 5)
+            if is_single_glyph_text
+            else max(int(round(icon_dim * 0.58)), 6)
+        )
         r_max = min(int(round(icon_dim * 1.85)), int(round(48 * dpi_scale)))
         if (
             cx - r_max - 4 < 0
@@ -291,8 +301,8 @@ def _recover_missing_icon_circles(
         ):
             continue
 
-        # Sample a 36-point ring at r_start + 2px to detect uniform circular badge fill
-        r_probe = r_start + max(2, int(round(2 * dpi_scale)))
+        # Sample a 36-point ring at r_start + pad to detect uniform circular badge fill
+        r_probe = r_start + (max(1, int(round(1.5 * dpi_scale))) if is_single_glyph_text else max(2, int(round(2 * dpi_scale))))
         angles = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
         xs_p = np.round(cx + r_probe * np.cos(angles)).astype(np.int32)
         ys_p = np.round(cy + r_probe * np.sin(angles)).astype(np.int32)
@@ -330,7 +340,8 @@ def _recover_missing_icon_circles(
                     found_edge = True
                 break
 
-        if not found_edge or r_outer < r_probe + 2:
+        min_expand = 1 if is_single_glyph_text else 2
+        if not found_edge or r_outer < r_probe + min_expand:
             continue
 
         # Verify the 4 square corners outside the circle match parent bg (proves circle!)
@@ -413,6 +424,32 @@ def _recover_missing_dots(
     max_d = max(14, int(round(12 * dpi_scale)))
     idx_counter = 0
 
+    # Collect circular FRAME nodes so corner-clip residuals from a rounded-square
+    # icon misclassified as a circle (e.g. PulseAI blue logo) repair the frame's
+    # cornerRadius instead of spawning 4 fake corner Indicator Dots.
+    circular_frames: list[tuple[dict[str, Any], float, float, float, float, np.ndarray]] = []
+    for node, _ in _walk_with_parents(root):
+        if node.get("type") != "FRAME":
+            continue
+        cr = node.get("cornerRadius")
+        x1, y1, x2, y2 = _node_box(node)
+        fw, fh = x2 - x1, y2 - y1
+        if (
+            isinstance(cr, (int, float))
+            and min(fw, fh) >= 16.0
+            and float(cr) >= min(fw, fh) * 0.44
+            and 0.8 <= (fw / max(fh, 1.0)) <= 1.25
+        ):
+            fills = node.get("fills") or []
+            if fills and isinstance(fills[0], dict) and fills[0].get("type") == "SOLID":
+                c = str(fills[0].get("color", "")).lstrip("#")
+                if len(c) == 6:
+                    frgb = np.array([int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)], dtype=np.float32)
+                    circular_frames.append((node, x1, y1, x2, y2, frgb))
+
+    corner_hits_by_frame: dict[str, tuple[dict[str, Any], int]] = {}
+    deferred_dots: list[tuple[int, int, int, int, np.ndarray]] = []
+
     for lbl in range(1, n_lbl):
         dx = int(stats[lbl, cv2.CC_STAT_LEFT])
         dy = int(stats[lbl, cv2.CC_STAT_TOP])
@@ -434,6 +471,28 @@ def _recover_missing_dots(
         if float(np.median(np.linalg.norm(dot_px - med, axis=1))) > 36.0:
             continue
 
+        dcx = dx + dw / 2.0
+        dcy = dy + dh / 2.0
+        matched_circ = False
+        for cnode, cx1, cy1, cx2, cy2, frgb in circular_frames:
+            if cx1 - 2.0 <= dcx <= cx2 + 2.0 and cy1 - 2.0 <= dcy <= cy2 + 2.0:
+                if float(np.linalg.norm(med - frgb)) <= 36.0:
+                    cid = str(cnode.get("id", ""))
+                    prev = corner_hits_by_frame.get(cid)
+                    corner_hits_by_frame[cid] = (cnode, (prev[1] if prev else 0) + 1)
+                    matched_circ = True
+                    break
+        if not matched_circ:
+            deferred_dots.append((dx, dy, dw, dh, med))
+
+    # Heal rounded-square frames that were wrongly snapped to full circles
+    for cid, (cnode, cnt) in corner_hits_by_frame.items():
+        if cnt >= 2:
+            x1, y1, x2, y2 = _node_box(cnode)
+            cnode["cornerRadius"] = round(min(x2 - x1, y2 - y1) * 0.24, 1)
+            recovered_ids.append(cid)
+
+    for dx, dy, dw, dh, med in deferred_dots:
         parent = _find_smallest_enclosing_frame(root, float(dx), float(dy), float(dw), float(dh))
         dot_id = f"res-dot-{idx_counter}"
         idx_counter += 1
@@ -512,12 +571,34 @@ def _recover_missing_modal_sheet(
     if float(np.median(np.linalg.norm(sheet_pixels - med, axis=1))) > 10.0:
         return
 
-    # Ensure root doesn't already have a full-width frame starting near sheet_top
+    # If a full-width same-color top drag-handle band sits directly above
+    # `sheet_top` (e.g. Swap modal's top strip y=515..614), absorb it into the
+    # single unified Modal Sheet from `band.y` so there is zero horizontal seam.
+    merged_band: Optional[dict[str, Any]] = None
     for ch in root.get("children") or []:
         if isinstance(ch, dict) and ch.get("type") == "FRAME":
             cx1, cy1, cx2, cy2 = _node_box(ch)
-            if (cx2 - cx1) >= img_w * 0.85 and abs(cy1 - sheet_top) <= 40:
+            cw, ch_h = cx2 - cx1, cy2 - cy1
+            if cw >= img_w * 0.85 and abs(cy1 - sheet_top) <= 40 and ch_h >= img_h * 0.35:
                 return
+            if (
+                cw >= img_w * 0.85
+                and 20.0 <= ch_h <= 180.0 * dpi_scale
+                and abs(cy2 - sheet_top) <= 18.0
+                and cy1 >= img_h * 0.10
+            ):
+                fills = ch.get("fills") or []
+                if fills and isinstance(fills[0], dict) and fills[0].get("type") == "SOLID":
+                    c = str(fills[0].get("color", "")).lstrip("#")
+                    if len(c) == 6:
+                        brgb = np.array(
+                            [int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)],
+                            dtype=np.float32,
+                        )
+                        if float(np.linalg.norm(brgb - med)) <= 14.0:
+                            merged_band = ch
+                            sheet_top = int(round(cy1))
+                            break
 
     sheet_id = "res-sheet-0"
     rad = round(min(32.0 * dpi_scale, 48.0), 1)
@@ -540,6 +621,13 @@ def _recover_missing_modal_sheet(
     }
     children = root.get("children")
     if isinstance(children, list):
+        if merged_band is not None and merged_band in children:
+            # Promote drag-handle children out of the split band before removing it
+            band_idx = children.index(merged_band)
+            promoted_kids = list(merged_band.get("children") or [])
+            children.remove(merged_band)
+            for offset, pk in enumerate(promoted_kids):
+                children.insert(min(band_idx + offset, len(children)), pk)
         children.insert(0, sheet_frame)
         recovered_ids.append(sheet_id)
         # Update uncovered canvas pixels in rend_arr below sheet_top to the
