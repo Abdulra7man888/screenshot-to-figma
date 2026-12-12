@@ -134,7 +134,11 @@ def _infer_primary_alignment(
         ):
             return "SPACE_BETWEEN"
 
-    if abs(start_pad - end_pad) <= 12.0 and start_pad >= 12.0:
+    if abs(start_pad - end_pad) <= 4.0 and start_pad >= 12.0:
+        if len(child_spans) == 1 and container_span > 0 and (child_spans[0] / container_span) >= 0.72:
+            if abs(start_pad - end_pad) <= 2.5:
+                return "CENTER"
+            return "MIN" if start_pad <= end_pad else "MAX"
         return "CENTER"
     if start_pad > end_pad + 16.0 and end_pad <= 32.0:
         return "MAX"
@@ -149,6 +153,17 @@ def _infer_counter_alignment(
 ) -> CounterAxisAlignItems:
     if not child_starts:
         return "MIN"
+
+    # For a single child, require genuine left/right (or top/bottom) margin
+    # symmetry within <= 4px before centering so wide left-aligned text inside
+    # cards (e.g. IF/THEN automation rules) is never shifted to CENTER.
+    if len(child_starts) == 1:
+        start_pad = child_starts[0] - container_start
+        end_pad = container_end - child_ends[0]
+        if abs(start_pad - end_pad) <= 4.0:
+            return "CENTER"
+        return "MIN" if start_pad <= end_pad else "MAX"
+
     container_center = (container_start + container_end) / 2.0
     child_centers = [(s + e) / 2.0 for s, e in zip(child_starts, child_ends)]
 
@@ -159,9 +174,11 @@ def _infer_counter_alignment(
         child_starts
     )
     end_dev = sum(abs(e - max(child_ends)) for e in child_ends) / len(child_ends)
+    left_margin = min(child_starts) - container_start
+    right_margin = container_end - max(child_ends)
 
-    # Prefer MIN if children are tightly aligned to the start edge (e.g. avatar + top-aligned name)
-    if start_dev <= 2.5 and center_dev > 3.5:
+    # Prefer MIN when children share a clean start edge and are clearly left/top-anchored
+    if start_dev <= 3.5 and (center_dev > 3.5 or left_margin + 6.0 < right_margin):
         return "MIN"
     # If children are well-centered within the container (e.g., navbar items)
     if center_dev <= 6.0:
@@ -171,6 +188,105 @@ def _infer_counter_alignment(
     if end_dev < start_dev and end_dev <= center_dev:
         return "MAX"
     return "CENTER"
+
+
+def _simulate_auto_layout_drift(
+    container: BoundingBox,
+    ordered: Sequence[BoundingBox],
+    mode: str,
+    primary: PrimaryAxisAlignItems,
+    counter: CounterAxisAlignItems,
+    spacing: float,
+    padding: PaddingBox,
+) -> tuple[float, float]:
+    """
+    Simulate Figma's Auto Layout child placement and return
+    `(max_primary_drift, max_counter_drift)` in pixels against the true
+    detected child coordinates.
+    """
+    n = len(ordered)
+    if n == 0 or mode not in ("HORIZONTAL", "VERTICAL"):
+        return (0.0, 0.0)
+
+    if mode == "HORIZONTAL":
+        inner_p = max(0.0, container.width - padding.left - padding.right)
+        inner_c = max(0.0, container.height - padding.top - padding.bottom)
+        p_origin = container.x + padding.left
+        c_origin = container.y + padding.top
+        p_sizes = [b.width for b in ordered]
+        c_sizes = [b.height for b in ordered]
+        p_actual = [b.x for b in ordered]
+        c_actual = [b.y for b in ordered]
+    else:
+        inner_p = max(0.0, container.height - padding.top - padding.bottom)
+        inner_c = max(0.0, container.width - padding.left - padding.right)
+        p_origin = container.y + padding.top
+        c_origin = container.x + padding.left
+        p_sizes = [b.height for b in ordered]
+        c_sizes = [b.width for b in ordered]
+        p_actual = [b.y for b in ordered]
+        c_actual = [b.x for b in ordered]
+
+    total_p = sum(p_sizes)
+    if primary == "SPACE_BETWEEN" and n >= 2:
+        step_gap = max(0.0, (inner_p - total_p) / float(n - 1))
+        cursor = p_origin
+    else:
+        step_gap = spacing
+        content_p = total_p + spacing * max(0, n - 1)
+        if primary == "CENTER":
+            cursor = p_origin + (inner_p - content_p) / 2.0
+        elif primary == "MAX":
+            cursor = p_origin + (inner_p - content_p)
+        else:
+            cursor = p_origin
+
+    max_p_drift = 0.0
+    max_c_drift = 0.0
+    for idx in range(n):
+        sim_p = cursor
+        cursor += p_sizes[idx] + step_gap
+
+        if counter == "CENTER":
+            sim_c = c_origin + (inner_c - c_sizes[idx]) / 2.0
+        elif counter == "MAX":
+            sim_c = c_origin + (inner_c - c_sizes[idx])
+        else:
+            sim_c = c_origin
+
+        max_p_drift = max(max_p_drift, abs(sim_p - p_actual[idx]))
+        max_c_drift = max(max_c_drift, abs(sim_c - c_actual[idx]))
+
+    return (max_p_drift, max_c_drift)
+
+
+def _best_counter_alignment_for_drift(
+    container: BoundingBox,
+    ordered: Sequence[BoundingBox],
+    mode: str,
+    primary: PrimaryAxisAlignItems,
+    default_counter: CounterAxisAlignItems,
+    spacing: float,
+    padding: PaddingBox,
+) -> tuple[CounterAxisAlignItems, float, float]:
+    """
+    Pick whichever counter-axis alignment minimizes pixel drift against the
+    original screenshot, keeping `default_counter` on ties.
+    """
+    best_c = default_counter
+    best_p_drift, best_c_drift = _simulate_auto_layout_drift(
+        container, ordered, mode, primary, default_counter, spacing, padding
+    )
+    for cand in ("MIN", "CENTER", "MAX"):
+        if cand == default_counter:
+            continue
+        p_d, c_d = _simulate_auto_layout_drift(
+            container, ordered, mode, primary, cand, spacing, padding  # type: ignore[arg-type]
+        )
+        if c_d + 0.5 < best_c_drift:
+            best_c = cand  # type: ignore[assignment]
+            best_p_drift, best_c_drift = p_d, c_d
+    return (best_c, best_p_drift, best_c_drift)
 
 
 def infer_auto_layout(
@@ -284,6 +400,11 @@ def infer_auto_layout(
             [b.y2 for b in ordered],
         )
         spacing = 0.0 if primary == "SPACE_BETWEEN" else round(float(median(gaps)), 2)
+        counter, p_drift, c_drift = _best_counter_alignment_for_drift(
+            container_bounds, ordered, "HORIZONTAL", primary, counter, spacing, padding
+        )
+        if p_drift > max(16.0, container_bounds.width * 0.05) or c_drift > 16.0:
+            return AutoLayoutProps(layout_mode="NONE", padding=padding)
         return AutoLayoutProps(
             layout_mode="HORIZONTAL",
             primary_axis_align_items=primary,
@@ -312,6 +433,11 @@ def infer_auto_layout(
             [b.x2 for b in ordered],
         )
         spacing = 0.0 if primary == "SPACE_BETWEEN" else round(float(median(gaps)), 2)
+        counter, p_drift, c_drift = _best_counter_alignment_for_drift(
+            container_bounds, ordered, "VERTICAL", primary, counter, spacing, padding
+        )
+        if p_drift > max(16.0, container_bounds.height * 0.05) or c_drift > 16.0:
+            return AutoLayoutProps(layout_mode="NONE", padding=padding)
         return AutoLayoutProps(
             layout_mode="VERTICAL",
             primary_axis_align_items=primary,

@@ -32,7 +32,11 @@ from vision_pipeline.nms import (
     containment_ratio,
 )
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
-from vision_pipeline.vectorizer import vectorize_chart, vectorize_icon
+from vision_pipeline.vectorizer import (
+    _detect_horizontal_gridlines,
+    vectorize_chart,
+    vectorize_icon,
+)
 
 _TEXT_HEAVY_IMAGE_OCR_THRESHOLD = 3
 _CHART_MAX_OCR_LABELS = 2
@@ -222,6 +226,79 @@ def _sample_exterior_bg_rgb(
     return (int(round(med[0])), int(round(med[1])), int(round(med[2])))
 
 
+def _expand_chart_bounds_for_upper_gridlines(
+    arr: np.ndarray,
+    bounds: BoundingBox,
+    chart_bg_rgb: tuple[int, int, int],
+    ocr_regions: Sequence[OCRRegion],
+    parent_containers: Sequence[BoundingBox],
+) -> BoundingBox:
+    """
+    When a chart's Canny contour box tightly hugs the curve peak, upper
+    horizontal dashed/solid gridlines sitting *above* the curve peak inside
+    the same plot card can be clipped out. Probe the band above `bounds.y`
+    (stopping below any chart-header OCR text or parent card top edge) and
+    expand `bounds.y` upward if horizontal gridlines exist there.
+    """
+    if bounds.width < 240.0 or bounds.height < 80.0:
+        return bounds
+
+    img_h, img_w = arr.shape[:2]
+    x1 = max(0, int(round(bounds.x)))
+    x2 = min(img_w, int(round(bounds.x2)))
+    y_cur = max(0, int(round(bounds.y)))
+    if x2 - x1 < 120 or y_cur < 24:
+        return bounds
+
+    # Determine safe upper ceiling from enclosing container + header OCR text
+    y_ceil = max(0, y_cur - int(round(min(bounds.height * 0.65, 260.0))))
+    for pb in parent_containers:
+        if containment_ratio(bounds, pb) >= 0.85 and pb.area > bounds.area * 1.15:
+            y_ceil = max(y_ceil, int(round(pb.y)) + 8)
+    for reg in ocr_regions:
+        # Stop below non-axis header labels sitting above the chart in the same column
+        if (
+            reg.bounds.y2 <= bounds.y + 4.0
+            and reg.bounds.y2 >= y_ceil
+            and reg.bounds.x2 > bounds.x + bounds.width * 0.12
+            and reg.bounds.x < bounds.x2 - bounds.width * 0.12
+            and len(reg.text.strip()) >= 4
+        ):
+            y_ceil = max(y_ceil, int(round(reg.bounds.y2)) + 4)
+
+    if y_cur - y_ceil < 16:
+        return bounds
+
+    probe_y2 = min(img_h, y_cur + 12)
+    probe = arr[y_ceil:probe_y2, x1:x2, :3].astype(np.float32)
+    if probe.shape[0] < 14 or probe.shape[1] < 48:
+        return bounds
+
+    bg = np.array(chart_bg_rgb, dtype=np.float32)
+    dist = np.linalg.norm(probe - bg, axis=2)
+    chroma = np.max(probe, axis=2) - np.min(probe, axis=2)
+    bg_chroma = float(np.max(bg) - np.min(bg))
+
+    upper_lines = _detect_horizontal_gridlines(
+        probe, dist, chroma, bg_chroma, 0, y_ceil
+    )
+    above = [gy for gy, _, _ in upper_lines if gy < bounds.y - 6.0]
+    if not above:
+        return bounds
+
+    new_y = max(float(y_ceil), min(above) - 8.0)
+    delta_y = bounds.y - new_y
+    if delta_y <= 4.0:
+        return bounds
+
+    return BoundingBox(
+        x=bounds.x,
+        y=round(new_y, 2),
+        width=bounds.width,
+        height=round(bounds.height + delta_y, 2),
+    )
+
+
 def _count_ocr_centers_inside(
     box: BoundingBox,
     ocr_regions: Sequence[OCRRegion],
@@ -352,26 +429,39 @@ class VisionPipeline:
                 reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
             elif (
                 el.kind == "IMAGE"
+                and ocr_inside >= 1
+                and (el.bounds.width / max(el.bounds.height, 1.0)) >= 1.35
+                and el.bounds.height <= 90.0
+            ):
+                # Pill buttons containing a flag/icon + OCR label (e.g. "1D",
+                # "USD", "EUR") stay editable BUTTON frames while their inner
+                # circular flag stays a lossless IMAGE crop.
+                reconciled_detected.append(el.model_copy(update={"kind": "BUTTON"}))
+            elif (
+                el.kind == "IMAGE"
                 and ocr_inside >= _TEXT_HEAVY_IMAGE_OCR_THRESHOLD
             ):
                 reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
             else:
                 reconciled_detected.append(el)
 
-        # Drop stray non-text curve/area fragments sitting inside a verified CHART
-        # (e.g. 3px horizontal curve slices or shaded chart sub-rectangles), while
-        # preserving real chart tooltips that strictly enclose an OCR label.
+        # Drop stray non-text curve/area fragments sitting inside a verified CHART,
+        # while preserving real chart tooltips that tightly wrap an OCR label
+        # (e.g. "Nov: $118,200 (+12.4%)" or "$148,920").
         chart_boxes = [el.bounds for el in reconciled_detected if el.kind == "CHART"]
         if chart_boxes:
             cleaned_detected: list[DetectedElement] = []
             for el in reconciled_detected:
-                strictly_encloses_ocr = any(
-                    containment_ratio(reg.bounds, el.bounds) >= 0.85
+                encloses_tooltip_ocr = any(
+                    containment_ratio(reg.bounds, el.bounds) >= 0.72
+                    and el.bounds.height >= reg.bounds.height * 1.15
+                    and el.bounds.height <= reg.bounds.height * 2.5
+                    and el.bounds.width <= reg.bounds.width * 2.2
                     for reg in ocr_regions
                 )
                 if (
                     el.kind in ("CONTAINER", "BUTTON")
-                    and not strictly_encloses_ocr
+                    and not encloses_tooltip_ocr
                     and any(
                         containment_ratio(el.bounds, cb) >= 0.80
                         and el.bounds.area < cb.area * 0.35
@@ -460,17 +550,30 @@ class VisionPipeline:
                     int(round(med[1])),
                     int(round(med[2])),
                 )
+                parent_container_boxes = [
+                    other.bounds
+                    for other in merged
+                    if other is not el and other.kind == "CONTAINER"
+                ]
+                expanded_bounds = _expand_chart_bounds_for_upper_gridlines(
+                    arr, el.bounds, chart_bg_rgb, ocr_regions, parent_container_boxes
+                )
+                if expanded_bounds != el.bounds:
+                    updates["bounds"] = expanded_bounds
+                    patch = _crop_patch(arr, expanded_bounds)
+                else:
+                    expanded_bounds = el.bounds
                 # Mask any OCR text boxes intersecting this chart patch so text
                 # labels are not traced into the chart stroke.
                 local_ocr_masks: list[tuple[int, int, int, int]] = []
-                bx1 = int(round(el.bounds.x))
-                by1 = int(round(el.bounds.y))
+                bx1 = int(round(expanded_bounds.x))
+                by1 = int(round(expanded_bounds.y))
                 for reg in ocr_regions:
-                    if compute_iou(el.bounds, reg.bounds) > 0.0 or (
-                        el.bounds.x < reg.bounds.x2
-                        and reg.bounds.x < el.bounds.x2
-                        and el.bounds.y < reg.bounds.y2
-                        and reg.bounds.y < el.bounds.y2
+                    if compute_iou(expanded_bounds, reg.bounds) > 0.0 or (
+                        expanded_bounds.x < reg.bounds.x2
+                        and reg.bounds.x < expanded_bounds.x2
+                        and expanded_bounds.y < reg.bounds.y2
+                        and reg.bounds.y < expanded_bounds.y2
                     ):
                         pad_m = 3
                         local_ocr_masks.append(
@@ -481,7 +584,9 @@ class VisionPipeline:
                                 int(round(reg.bounds.y2)) - by1 + pad_m,
                             )
                         )
-                chart_svg = vectorize_chart(patch, chart_bg_rgb, mask_boxes=local_ocr_masks)
+                chart_svg = vectorize_chart(
+                    patch, chart_bg_rgb, mask_boxes=local_ocr_masks
+                )
                 if chart_svg is not None:
                     updates["svg_path"] = chart_svg
                 else:

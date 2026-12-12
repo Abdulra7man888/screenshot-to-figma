@@ -75,19 +75,42 @@ def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     unique_buckets = int(np.unique(packed).size)
     sec_std = _rgb_secondary_color_std(flat)
 
-    # Small square avatars (20-48 logical px) have fewer pixels so use slightly
-    # softer bucket thresholds while requiring genuine multi-hue (non-1D) color.
+    # Small square avatars (20-56 logical px) and dimmed modal avatars or tiny
+    # multi-color flag badges have fewer pixels / reduced contrast under scrims,
+    # so use calibrated bucket thresholds while requiring genuine multi-hue
+    # (non-1D) color spread.
     logical_max = max(h, w) / max(dpi_scale, 1.0)
-    if logical_max <= 56.0:
-        aspect = w / max(float(h), 1.0)
-        if not (0.75 <= aspect <= 1.35):
-            return False
-        return (
-            color_std >= 24.0
+    if logical_max <= 64.0:
+        if 0.75 <= aspect <= 1.35:
+            if (
+                color_std >= 24.0
+                and edge_density >= 0.08
+                and unique_buckets >= 16
+                and sec_std >= 11.0
+            ):
+                return True
+            # Dimmed portrait avatars under a dark modal backdrop (mean lum < 110)
+            mean_lum = float(np.mean(flat))
+            if (
+                mean_lum < 110.0
+                and color_std >= 13.0
+                and edge_density >= 0.05
+                and unique_buckets >= 10
+                and sec_std >= 6.5
+            ):
+                return True
+        # Tiny multi-color flags / emblems (e.g. US flag 24x18 or 28x20)
+        if (
+            logical_max <= 44.0
+            and 0.70 <= aspect <= 1.75
+            and color_std >= 26.0
             and edge_density >= 0.08
-            and unique_buckets >= 16
-            and sec_std >= 11.0
-        )
+            and unique_buckets >= 10
+            and sec_std >= 16.0
+        ):
+            return True
+        if logical_max <= 56.0:
+            return False
 
     return (
         color_std >= 38.0
@@ -505,8 +528,8 @@ def _extract_filled_primitives(
     bar_min_w = max(24, int(round(24 * dpi_scale)))
     bar_accent_min_w = max(14, int(round(14 * dpi_scale)))
     pill_min_h = max(16, int(round(16 * dpi_scale)))
-    pill_max_h = max(44, int(round(44 * dpi_scale)))
-    pill_min_w = max(36, int(round(36 * dpi_scale)))
+    pill_max_h = max(48, int(round(48 * dpi_scale)))
+    pill_min_w = max(28, int(round(28 * dpi_scale)))
     inp_min_h = max(28, int(round(28 * dpi_scale)))
     inp_max_h = max(56, int(round(56 * dpi_scale)))
 
@@ -544,7 +567,7 @@ def _extract_filled_primitives(
     # Pass 1: High-chroma accent mask (progress bar fills, colored pills, CTA buttons)
     chroma = np.max(farr, axis=2) - np.min(farr, axis=2)
     dist_canvas = np.max(np.abs(farr - bg_arr), axis=2)
-    chroma_mask = np.where((chroma >= 24.0) & (dist_canvas >= 16.0), 255, 0).astype(
+    chroma_mask = np.where((chroma >= 20.0) & (dist_canvas >= 14.0), 255, 0).astype(
         np.uint8
     )
 
@@ -571,14 +594,14 @@ def _extract_filled_primitives(
                     )
             continue
 
-        # Colored status pill / badge / primary button
-        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2 and fill_ratio >= 0.68:
+        # Colored status pill / badge / primary button (including short badges like "Over")
+        if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2 and fill_ratio >= 0.65:
             patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
             med = np.median(patch, axis=0)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
-            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
+            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 12.0:
                 # Allow inner text strokes while ensuring a uniform pill surface
-                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.52:
+                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 24.0)) >= 0.50:
                     est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
                     radius = est_r if est_r > 0 else round(bh / 2.0, 2)
                     _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.86)
@@ -599,8 +622,11 @@ def _extract_filled_primitives(
             continue
         aspect = bw / max(float(bh), 1.0)
 
-        # Progress bar track (neutral gray or 2-tone track + fill bar)
-        if bar_min_h <= bh <= bar_max_h and bw >= bar_min_w and aspect >= 3.0:
+        # Progress bar track (neutral gray or 2-tone track + fill bar).
+        # Skip the top mobile status bar (y < 4.5% of height on portrait screens)
+        # so curved retina Wi-Fi arcs (e.g. 60x19) are not turned into solid bars.
+        in_mobile_status_bar = h > w * 1.4 and y < int(h * 0.045)
+        if not in_mobile_status_bar and bar_min_h <= bh <= bar_max_h and bw >= bar_min_w and aspect >= 3.0:
             patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
             if ext_med is not None:
@@ -621,16 +647,46 @@ def _extract_filled_primitives(
             )
             continue
 
-        # Neutral filled status pill / badge (e.g. subtle gray badge on white/dark card)
+        # Neutral filled status pill / badge or elevated tooltip card
+        # (e.g. subtle gray badge or white shadowed chart tooltip on light bg)
         if pill_min_h <= bh <= pill_max_h and bw >= pill_min_w and aspect >= 1.2:
-            patch = farr[y : y + bh, x : x + bw].reshape(-1, 3)
+            patch2d = farr[y : y + bh, x : x + bw]
+            patch = patch2d.reshape(-1, 3)
             med = np.median(patch, axis=0)
             ext_med = _sample_exterior_ring_median(arr, x, y, bw, bh)
-            if ext_med is not None and float(np.linalg.norm(med - ext_med)) >= 16.0:
-                if float(np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)) >= 0.55:
-                    est_r = _estimate_corner_radius(arr, x, y, bw, bh)
+            if ext_med is not None:
+                ext_diff = float(np.linalg.norm(med - ext_med))
+                uniform_ratio = float(
+                    np.mean(np.linalg.norm(patch - med, axis=1) <= 22.0)
+                )
+                if ext_diff >= 14.0 and uniform_ratio >= 0.55:
+                    est_r = _estimate_corner_radius(arr, x, y, bw, bh, dpi_scale=dpi_scale)
                     radius = est_r if est_r > 0 else round(bh / 2.0, 2)
                     _add_primitive(x, y, bw, bh, "BUTTON", radius, conf=0.84)
+                elif (
+                    aspect >= 1.8
+                    and bw >= int(round(64 * dpi_scale))
+                    and uniform_ratio >= 0.60
+                ):
+                    border = np.concatenate(
+                        [
+                            patch2d[:2, :, :].reshape(-1, 3),
+                            patch2d[-2:, :, :].reshape(-1, 3),
+                            patch2d[:, :2, :].reshape(-1, 3),
+                            patch2d[:, -2:, :].reshape(-1, 3),
+                        ],
+                        axis=0,
+                    )
+                    border_distinct = float(
+                        np.mean(np.linalg.norm(border - med, axis=1) >= 10.0)
+                    )
+                    if border_distinct >= 0.40:
+                        est_r = _estimate_corner_radius(
+                            arr, x, y, bw, bh, dpi_scale=dpi_scale
+                        )
+                        _add_primitive(
+                            x, y, bw, bh, "CONTAINER", est_r if est_r > 0 else 8.0, conf=0.84
+                        )
 
     return primitives
 
