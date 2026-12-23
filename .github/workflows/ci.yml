@@ -85,7 +85,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: services/vision-pipeline/pyproject.toml
       - name: Install dependencies
-        run: pip install -e ".[opencv,dev]"
+        run: pip install -e ../layout-solver -e ".[opencv,dev]"
       - name: Run pytest
         run: pytest -v
 
@@ -139,7 +139,7 @@ jobs:
             services/pipeline-worker/pyproject.toml
       - name: Install all workspace Python packages
         run: |
-          pip install -e ./services/vision-pipeline \
+          pip install -e "./services/vision-pipeline[opencv]" \
             -e ./services/layout-solver \
             -e ./services/visual-verifier \
             -e ./apps/api-gateway \
