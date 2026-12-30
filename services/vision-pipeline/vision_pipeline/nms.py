@@ -95,10 +95,34 @@ def class_aware_nms(
         img for img in images if img.bounds.width <= 300.0 and img.bounds.height <= 300.0
     ]
     containers = [el for el in kept if el.kind == "CONTAINER"]
+    buttons = [el for el in kept if el.kind == "BUTTON"]
+    box_shells = [*inputs, *buttons, *containers]
     final_kept: list[DetectedElement] = []
     for el in kept:
         if el.kind == "BUTTON" and any(
             compute_iou(el.bounds, inp.bounds) >= 0.78 for inp in inputs
+        ):
+            continue
+        # Collapse concentric inner/outer Canny border duplicates across BUTTON & CONTAINER
+        # (e.g. 78x30 inner contour inside 82x33 bordered '8:00 PM' button), keeping the
+        # true outer shell while preserving thin progress-bar fills (height <= 16).
+        if (
+            el.kind in ("CONTAINER", "BUTTON")
+            and el.bounds.height > 16.0
+            and any(
+                shell is not el
+                and shell.bounds.area > el.bounds.area
+                and el.bounds.area >= shell.bounds.area * 0.68
+                and el.bounds.x >= shell.bounds.x - 1.0
+                and el.bounds.y >= shell.bounds.y - 1.0
+                and el.bounds.x2 <= shell.bounds.x2 + 1.0
+                and el.bounds.y2 <= shell.bounds.y2 + 1.0
+                and (el.bounds.x - shell.bounds.x) <= 5.0
+                and (shell.bounds.x2 - el.bounds.x2) <= 5.0
+                and (el.bounds.y - shell.bounds.y) <= 5.0
+                and (shell.bounds.y2 - el.bounds.y2) <= 5.0
+                for shell in box_shells
+            )
         ):
             continue
         if el.kind == "CHART" and any(

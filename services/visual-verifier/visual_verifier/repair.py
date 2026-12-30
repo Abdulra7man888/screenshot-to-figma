@@ -15,7 +15,12 @@ from visual_verifier.metrics import (
     find_mismatched_regions,
 )
 from visual_verifier.renderer import PillowPreviewRenderer, PreviewRenderer
-from visual_verifier.residual_recovery import recover_missing_residuals
+from visual_verifier.residual_recovery import (
+    PatchProposer,
+    convergent_refine,
+    propose_deterministic_tile_patches,
+    propose_hybrid_tile_patches,
+)
 
 
 class VerificationResult(BaseModel):
@@ -187,19 +192,24 @@ def _index_nodes(root: dict[str, Any]) -> dict[str, dict[str, Any]]:
 class VisualVerifier:
     """
     Renders an IR v1 DesignDocument, computes global SSIM & LPIPS against the
-    original screenshot, identifies mismatched node patches, and runs a strictly
-    bounded (max 1 pass) subtree repair that never regresses visual quality.
+    original screenshot, repairs mismatched frame fills, and runs the SSIM-gated
+    convergent render-and-refine loop (`convergent_refine`, up to 3 iterations)
+    with strict monotonic rollback (never regresses visual quality).
     """
 
-    HARD_MAX_PASSES = 1
+    HARD_MAX_PASSES = 3
 
     def __init__(
         self,
         renderer: Optional[PreviewRenderer] = None,
         mismatch_threshold: float = 0.10,
+        target_ssim: float = 0.97,
+        patch_proposer: Optional[PatchProposer] = None,
     ) -> None:
         self.renderer = renderer or PillowPreviewRenderer()
         self.mismatch_threshold = mismatch_threshold
+        self.target_ssim = target_ssim
+        self.patch_proposer = patch_proposer
 
     def _render_preview(
         self,
@@ -216,6 +226,7 @@ class VisualVerifier:
         original_bytes: bytes,
         ir_doc: dict[str, Any],
         max_passes: int = 1,
+        mode: str = "deterministic",
     ) -> VerificationResult:
         if not original_bytes:
             raise ValueError("original_bytes must not be empty.")
@@ -248,7 +259,7 @@ class VisualVerifier:
                 improved=False,
             )
 
-        # Single bounded repair + closed-loop residual recovery pass
+        # 1. Deterministic frame fill repair on mismatched nodes
         candidate_doc = copy.deepcopy(ir_doc)
         canvas = candidate_doc.get("canvas") or {}
         canvas_w = float(canvas.get("width", original_img.width))
@@ -264,58 +275,66 @@ class VisualVerifier:
                     _repair_node_in_place(target, original_img, canvas_w, canvas_h)
                     repaired_ids.append(region.node_id)
 
-        # Re-render after node fill repairs so residual recovery only flags
-        # genuinely missing elements rather than stale repaired-card diffs.
-        residual_base_img = (
-            self._render_preview(candidate_doc, original_img)
-            if repaired_ids
-            else rendered_img
-        )
-        recovered_ids = recover_missing_residuals(
-            original_img, residual_base_img, candidate_doc
-        )
-        repaired_ids.extend(recovered_ids)
+        # Gate deterministic fill repair monotonically before VLM refine
+        working_doc = ir_doc
+        working_ssim = initial_ssim
+        working_lpips = initial_lpips
+        working_error = initial_error
+        accepted_ids: list[str] = []
+        passes_used = 0
 
-        if not repaired_ids:
-            return VerificationResult(
-                ir_doc=ir_doc,
-                initial_ssim=round(initial_ssim, 4),
-                initial_lpips=round(initial_lpips, 4),
-                final_ssim=round(initial_ssim, 4),
-                final_lpips=round(initial_lpips, 4),
-                passes_executed=0,
-                repaired_node_ids=[],
-                mismatched_regions=mismatches,
-                improved=False,
+        if repaired_ids:
+            fill_img = self._render_preview(candidate_doc, original_img)
+            fill_ssim = compute_ssim(original_img, fill_img)
+            fill_lpips = compute_lpips(original_img, fill_img)
+            fill_error = (1.0 - fill_ssim) + fill_lpips
+            passes_used = 1
+            if fill_error < initial_error:
+                working_doc = candidate_doc
+                working_ssim = fill_ssim
+                working_lpips = fill_lpips
+                working_error = fill_error
+                accepted_ids.extend(repaired_ids)
+
+        # 2. SSIM-gated convergent render-and-refine loop (stops early at target_ssim)
+        remaining_iters = allowed_passes - passes_used
+        if working_ssim < self.target_ssim and remaining_iters > 0:
+            active_proposer: PatchProposer
+            if self.patch_proposer is not None:
+                active_proposer = self.patch_proposer
+            elif str(mode).strip().lower() == "hybrid":
+                active_proposer = propose_hybrid_tile_patches
+            else:
+                active_proposer = propose_deterministic_tile_patches
+            refine_res = convergent_refine(
+                original_img,
+                working_doc,
+                max_iters=remaining_iters,
+                target_ssim=self.target_ssim,
+                renderer=self.renderer,
+                patch_proposer=active_proposer,
             )
+            passes_used += refine_res.iterations
+            if refine_res.applied_patches > 0 and refine_res.final_ssim > working_ssim:
+                refined_img = self._render_preview(refine_res.ir_doc, original_img)
+                refined_lpips = compute_lpips(original_img, refined_img)
+                working_doc = refine_res.ir_doc
+                working_ssim = refine_res.final_ssim
+                working_lpips = refined_lpips
+                working_error = (1.0 - working_ssim) + working_lpips
+                for nid in refine_res.applied_node_ids:
+                    if nid not in accepted_ids:
+                        accepted_ids.append(nid)
 
-        repaired_img = self._render_preview(candidate_doc, original_img)
-        repaired_ssim = compute_ssim(original_img, repaired_img)
-        repaired_lpips = compute_lpips(original_img, repaired_img)
-        repaired_error = (1.0 - repaired_ssim) + repaired_lpips
-
-        if repaired_error < initial_error:
-            return VerificationResult(
-                ir_doc=candidate_doc,
-                initial_ssim=round(initial_ssim, 4),
-                initial_lpips=round(initial_lpips, 4),
-                final_ssim=round(repaired_ssim, 4),
-                final_lpips=round(repaired_lpips, 4),
-                passes_executed=1,
-                repaired_node_ids=repaired_ids,
-                mismatched_regions=mismatches,
-                improved=True,
-            )
-
-        # Never regress: discard candidate if perceptual error did not strictly improve
+        improved = working_error < initial_error and bool(accepted_ids)
         return VerificationResult(
-            ir_doc=ir_doc,
+            ir_doc=working_doc if improved else ir_doc,
             initial_ssim=round(initial_ssim, 4),
             initial_lpips=round(initial_lpips, 4),
-            final_ssim=round(initial_ssim, 4),
-            final_lpips=round(initial_lpips, 4),
-            passes_executed=1,
-            repaired_node_ids=[],
+            final_ssim=round(working_ssim if improved else initial_ssim, 4),
+            final_lpips=round(working_lpips if improved else initial_lpips, 4),
+            passes_executed=passes_used,
+            repaired_node_ids=accepted_ids if improved else [],
             mismatched_regions=mismatches,
-            improved=False,
+            improved=improved,
         )

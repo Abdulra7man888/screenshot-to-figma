@@ -102,8 +102,9 @@ def test_end_to_end_compilation_produces_valid_ir_v1_with_high_auto_layout_cover
     assert semantics.get("nav").role == "Navbar"  # type: ignore[union-attr]
     assert semantics.get("hero").role == "HeroCard"  # type: ignore[union-attr]
     assert semantics.get("hero-cta").role == "PrimaryButton"  # type: ignore[union-attr]
-    assert semantics.get("nav-search-icon").icon_library == "lucide"  # type: ignore[union-attr]
-    assert semantics.get("nav-search-icon").icon_name == "search"  # type: ignore[union-attr]
+    # Unmatched icons must NOT fall back to heuristic search/menu/circle
+    assert semantics.get("nav-search-icon").icon_library is None  # type: ignore[union-attr]
+    assert semantics.get("nav-search-icon").icon_name is None  # type: ignore[union-attr]
 
     compiler = IRCompiler()
     result = compiler.compile_with_metrics(extraction, semantics)
@@ -130,14 +131,14 @@ def test_end_to_end_compilation_produces_valid_ir_v1_with_high_auto_layout_cover
     assert avatar_node["cropBox"] == avatar_node["bounds"]
     assert avatar_node["scaleMode"] == "CROP"
 
-    # Verify VECTOR node satisfies IR v1 source invariant (iconLibrary + iconName)
+    # Verify VECTOR node satisfies IR v1 source invariant via svgPath (never fake search/menu/circle)
     nav_node = doc["root"]["children"][0]
     assert nav_node["layoutMode"] == "HORIZONTAL"
     assert nav_node["primaryAxisAlignItems"] == "SPACE_BETWEEN"
     icon_node = nav_node["children"][1]
     assert icon_node["type"] == "VECTOR"
-    assert icon_node["iconLibrary"] == "lucide"
-    assert icon_node["iconName"] == "search"
+    assert "svgPath" in icon_node
+    assert icon_node.get("iconName") is None
 
     # Verify TEXT node uses AUTO lineHeight
     brand_node = nav_node["children"][0]

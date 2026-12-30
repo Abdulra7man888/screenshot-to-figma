@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from app.models.ir import DesignDocument
 from app.models.jobs import JobStatus, ProgressEvent
-from app.services.cache import IRCache, RedisIRCache
+from app.services.cache import IRCache, RedisIRCache, build_cache_key
 from app.services.queue import JobQueue, RedisStreamsJobQueue
 from pipeline_worker.orchestrator import PipelineRunResult, ScreenshotToIRPipeline
 
@@ -38,20 +38,25 @@ class PipelineWorker:
         job_id: str,
         image_bytes: bytes,
         image_hash: str,
+        mode: str = "deterministic",
     ) -> tuple[DesignDocument, PipelineRunResult]:
         loop = asyncio.get_running_loop()
         pending_events: list[tuple[str, int, str]] = []
+        resolved_mode = (
+            "hybrid" if str(mode or "").strip().lower() == "hybrid" else "deterministic"
+        )
 
         def on_progress(stage: str, percent: int, message: str) -> None:
             pending_events.append((stage, percent, message))
 
+        def _invoke_pipeline() -> PipelineRunResult:
+            try:
+                return self.pipeline.run(image_bytes, on_progress, resolved_mode)
+            except TypeError:
+                return self.pipeline.run(image_bytes, on_progress)
+
         try:
-            result = await loop.run_in_executor(
-                None,
-                self.pipeline.run,
-                image_bytes,
-                on_progress,
-            )
+            result = await loop.run_in_executor(None, _invoke_pipeline)
 
             # Publish intermediate stage progress events in order
             for stage, percent, message in pending_events:
@@ -77,8 +82,9 @@ class PipelineWorker:
             )
             validated_doc = DesignDocument.model_validate(clean_ir_dict)
             result = result.model_copy(update={"ir_doc": clean_ir_dict})
+            cache_key = build_cache_key(image_hash, resolved_mode)
             await self.cache.set(
-                image_hash,
+                cache_key,
                 validated_doc,
                 ttl_seconds=self.cache_ttl_seconds,
             )

@@ -8,6 +8,7 @@ from fastapi import (
     BackgroundTasks,
     FastAPI,
     File,
+    Form,
     HTTPException,
     Response,
     UploadFile,
@@ -21,6 +22,8 @@ from redis.asyncio import Redis
 from app.config import Settings, get_settings
 from app.models.jobs import (
     TERMINAL_STATUSES,
+    VALID_CONVERSION_MODES,
+    ConversionMode,
     JobCreateResponse,
     JobStatus,
     JobStatusResponse,
@@ -29,6 +32,7 @@ from app.services.cache import (
     InMemoryIRCache,
     IRCache,
     RedisIRCache,
+    build_cache_key,
     compute_image_sha256,
 )
 from app.services.jobs import LocalPipelineRunner
@@ -119,7 +123,21 @@ def create_app(
         response: Response,
         background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
+        mode: str = Form("deterministic"),
     ) -> JobCreateResponse:
+        norm_mode = (mode or "deterministic").strip().lower()
+        if norm_mode not in VALID_CONVERSION_MODES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Unsupported conversion mode '{mode}'. "
+                    "Allowed modes: deterministic, hybrid."
+                ),
+            )
+        resolved_mode: ConversionMode = (
+            "hybrid" if norm_mode == "hybrid" else "deterministic"
+        )
+
         content_type = (file.content_type or "").lower()
         if content_type not in ALLOWED_IMAGE_CONTENT_TYPES:
             raise HTTPException(
@@ -146,11 +164,12 @@ def create_app(
             )
 
         image_hash = compute_image_sha256(data)
+        cache_key = build_cache_key(image_hash, resolved_mode)
         job_id = str(uuid.uuid4())
         ir_cache = _get_cache()
         job_queue = _get_queue()
 
-        cached_doc = await ir_cache.get(image_hash)
+        cached_doc = await ir_cache.get(cache_key)
         if cached_doc is not None:
             record = await job_queue.enqueue_job(
                 job_id=job_id,
@@ -158,6 +177,7 @@ def create_app(
                 content_type=content_type,
                 image_size=len(data),
                 cached_result=cached_doc,
+                mode=resolved_mode,
             )
             response.status_code = status.HTTP_200_OK
             return JobCreateResponse(
@@ -165,6 +185,7 @@ def create_app(
                 status=JobStatus.COMPLETED,
                 cached=True,
                 image_hash=image_hash,
+                mode=resolved_mode,
                 result=cached_doc,
             )
 
@@ -173,6 +194,7 @@ def create_app(
             image_hash=image_hash,
             content_type=content_type,
             image_size=len(data),
+            mode=resolved_mode,
         )
         if cfg.pipeline_mode == "local":
             runner = LocalPipelineRunner(
@@ -181,7 +203,9 @@ def create_app(
                 cache_ttl_seconds=cfg.cache_ttl_seconds,
                 pipeline=pipeline,
             )
-            background_tasks.add_task(runner.run, job_id, data, image_hash)
+            background_tasks.add_task(
+                runner.run, job_id, data, image_hash, resolved_mode
+            )
 
         response.status_code = status.HTTP_202_ACCEPTED
         return JobCreateResponse(
@@ -189,6 +213,7 @@ def create_app(
             status=record.status,
             cached=False,
             image_hash=image_hash,
+            mode=resolved_mode,
             result=None,
         )
 

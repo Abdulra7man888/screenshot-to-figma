@@ -20,8 +20,10 @@ from vision_pipeline.ocr import (
     MockOCREngine,
     PaddleOCRAdapter,
     RapidOCREngine,
+    SuryaOCREngine,
     WindowsOcrAdapter,
     _deduplicate_ocr_regions,
+    _is_rtl_text,
     _normalize_ocr_spacing,
     _restore_pixel_word_spaces,
     _stitch_overlapping_text,
@@ -32,8 +34,9 @@ from vision_pipeline.ocr import (
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("TotalPortfolioValue", "Total Portfolio Value"),
-        ("WorkspaceOverview", "Workspace Overview"),
+        # CamelCase tokens must NOT be unconditionally split
+        ("TotalPortfolioValue", "TotalPortfolioValue"),
+        ("WorkspaceOverview", "WorkspaceOverview"),
         ("Last30Days", "Last 30 Days"),
         ("Revenue&Growth", "Revenue & Growth"),
         ("Welcome back,Alex.Here", "Welcome back, Alex. Here"),
@@ -201,10 +204,10 @@ def test_tiled_ocr_maps_coordinates_recovers_small_text_and_deduplicates() -> No
     assert calls[0] == (1200, 800)
 
     by_text = {r.text: r for r in regions}
-    assert set(by_text.keys()) == {"Workspace Overview", "+ Create Project"}
+    assert set(by_text.keys()) == {"WorkspaceOverview", "+ Create Project"}
 
     # Deduplication kept the higher-confidence tiled detection
-    overview = by_text["Workspace Overview"]
+    overview = by_text["WorkspaceOverview"]
     assert overview.confidence == pytest.approx(0.97)
     assert overview.bounds == BoundingBox(x=40.0, y=30.0, width=180.0, height=24.0)
 
@@ -451,3 +454,51 @@ def test_stitch_overlapping_text_handles_spaceless_left_tile_and_q_icon_prefix()
     assert stitched2 == "responsive nitrogen-infused foam midsole, breathable mesh"
 
     assert _normalize_ocr_spacing("QCustomers") == "Customers"
+
+
+def test_surya_ocr_engine_full_page_multilingual_and_rtl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Line:
+        def __init__(self, text: str, bbox: list[float], confidence: float) -> None:
+            self.text = text
+            self.bbox = bbox
+            self.confidence = confidence
+
+    class _Page:
+        def __init__(self, text_lines: list[_Line]) -> None:
+            self.text_lines = text_lines
+
+    def fake_rec(images, langs, det_pred):
+        assert len(images) == 1
+        return [
+            _Page(
+                [
+                    _Line("إعدادات الحساب", [200.0, 20.0, 360.0, 48.0], 0.96),
+                    _Line("שלום עולם", [200.0, 60.0, 340.0, 86.0], 0.95),
+                    _Line("const userId = getSession（token）；", [20.0, 120.0, 320.0, 142.0], 0.97),
+                ]
+            )
+        ]
+
+    engine = SuryaOCREngine(device="cpu", predictor=(object(), fake_rec))
+    img = Image.new("RGB", (400, 200), "#FFFFFF")
+    regions = engine.extract_text(img)
+
+    assert [r.text for r in regions] == [
+        "إعدادات الحساب",
+        "שלום עולם",
+        "const userId = getSession(token);",
+    ]
+    assert _is_rtl_text(regions[0].text) is True
+    assert _is_rtl_text(regions[1].text) is True
+    assert _is_rtl_text(regions[2].text) is False
+
+    # Default OCR engine prefers SuryaOCREngine when surya is installed
+    monkeypatch.setenv("SNAPFIGMA_ENABLE_LOCAL_OCR", "true")
+    monkeypatch.setenv("SNAPFIGMA_OCR_ENGINE", "auto")
+    monkeypatch.setattr(
+        "vision_pipeline.ocr.importlib.util.find_spec",
+        lambda name: object() if name == "surya" else None,
+    )
+    assert isinstance(create_default_ocr_engine(), SuryaOCREngine)

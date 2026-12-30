@@ -10,6 +10,8 @@ import numpy as np
 from PIL import Image
 
 from vision_pipeline.models import BoundingBox, DetectedElement, ElementKind, OCRRegion
+from vision_pipeline.nms import containment_ratio
+from vision_pipeline.runtime import resolve_device
 
 
 class ElementDetector(ABC):
@@ -18,16 +20,42 @@ class ElementDetector(ABC):
         """Detect UI elements in the given PIL RGB image."""
 
 
-def _estimate_dpi_scale(img_w: int, img_h: int) -> float:
+def _estimate_dpi_scale(
+    img_w: int,
+    img_h: int,
+    ocr_regions: Sequence[OCRRegion] = (),
+) -> float:
     """
-    Estimate logical pixel scale factor (1.0 for standard desktop screenshots,
-    ~2.0-3.5 for high-DPI mobile screenshots like 1170x2532 or 1376x2981).
+    Estimate continuous logical UI pixel scale factor across any device
+    (@0.5x..@0.8x web/Figma previews, @1x desktop/web, @2x/@3x/@4x mobile & Retina),
+    combining viewport aspect priors with optical body-text height statistics.
     """
-    if img_h > img_w * 1.4 and img_w >= 700:
-        return max(1.0, min(4.0, img_w / 430.0))
-    if img_w >= 2400 and img_h >= 1400:
-        return max(1.0, min(3.0, img_w / 1440.0))
-    return 1.0
+    geom_scale = 1.0
+    if img_h > img_w * 1.35:
+        if img_w < 360:
+            geom_scale = max(0.50, img_w / 384.0)
+        elif img_w >= 640:
+            geom_scale = max(1.0, min(4.0, img_w / 393.0))
+    elif img_w >= 2200 and img_h >= 1250:
+        geom_scale = max(1.0, min(3.5, img_w / 1440.0))
+
+    if len(ocr_regions) >= 6:
+        single_hs = sorted(
+            reg.bounds.height
+            for reg in ocr_regions
+            if 5.0 <= reg.bounds.height <= 120.0
+            and "\n" not in reg.text
+            and len(reg.text.strip()) >= 2
+        )
+        if len(single_hs) >= 6:
+            p35_h = float(single_hs[int(len(single_hs) * 0.35)])
+            optical_scale = max(0.50, min(4.0, p35_h / 15.0))
+            if img_h > img_w * 1.35 or img_w < 500 or img_w >= 2200:
+                return round(0.55 * geom_scale + 0.45 * optical_scale, 3)
+            if optical_scale < 0.85 or optical_scale > 1.65:
+                return round(0.40 * geom_scale + 0.60 * optical_scale, 3)
+
+    return round(geom_scale, 3)
 
 
 def _rgb_secondary_color_std(pixels: np.ndarray) -> float:
@@ -45,43 +73,83 @@ def _rgb_secondary_color_std(pixels: np.ndarray) -> float:
     return float(np.sqrt(max(0.0, float(eigvals[1]))))
 
 
+def _is_flat_two_tone_badge(core_pixels: np.ndarray) -> bool:
+    """
+    Return True when >= 85% of inscribed interior pixels belong to at most 2
+    dominant flat color clusters (plus their linear anti-aliasing transition),
+    distinguishing flat initials avatars ('SA', 'MK', 'LH'), text badges
+    ('1 spot left'), and circular icon buttons from real photographs/portraits.
+    """
+    if core_pixels.shape[0] < 16:
+        return True
+    if core_pixels.shape[0] >= 12 and _rgb_secondary_color_std(core_pixels) <= 8.5:
+        return True
+    q = np.clip((core_pixels // 12).astype(np.int32), 0, 21)
+    packed = q[:, 0] * 484 + q[:, 1] * 22 + q[:, 2]
+    vals, counts = np.unique(packed, return_counts=True)
+    order = np.argsort(-counts)
+    top_v = int(vals[int(order[0])])
+    c1 = np.array(
+        [(top_v // 484) * 12 + 6, ((top_v // 22) % 22) * 12 + 6, (top_v % 22) * 12 + 6],
+        dtype=np.float32,
+    )
+    d1 = np.linalg.norm(core_pixels - c1, axis=1)
+    rem = core_pixels[d1 > 20.0]
+    if rem.shape[0] <= max(4, int(core_pixels.shape[0] * 0.14)):
+        return True
+    c2 = np.median(rem, axis=0)
+    vec = c2 - c1
+    v_sq = float(np.dot(vec, vec))
+    if v_sq < 16.0:
+        return float(np.mean(d1 <= 22.0)) >= 0.84
+    t = np.clip(((core_pixels - c1) @ vec) / v_sq, 0.0, 1.0)
+    proj = c1[None, :] + t[:, None] * vec[None, :]
+    seg_dist = np.linalg.norm(core_pixels - proj, axis=1)
+    return float(np.mean(seg_dist <= 18.0)) >= 0.85
+
+
 def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     """
-    Detect real photos and avatars by checking interior color variance, edge
-    density, multi-color richness (distinct quantized RGB buckets), and 2D RGB
-    color spread so flat/2-color UI cards, monochrome icons, and line charts
-    are excluded.
+    Detect real photos and portrait avatars by measuring interior color variance,
+    edge density, multi-color richness, and genuine continuous tonal diversity
+    strictly inside an inscribed core (so exterior background corners outside
+    rounded pills/initials avatars never fabricate a fake 3-color RGB triangle).
     """
     h, w, _ = patch.shape
-    min_dim = max(20, int(round(20 * dpi_scale)))
+    eff_scale = max(0.65, dpi_scale)
+    min_dim = max(16, int(round(20 * eff_scale)))
     if h < min_dim or w < min_dim:
         return False
-    # Reject ultra-wide/tall strips (e.g. 1144x40 table rows or navbars) that
-    # contain mixed colored badges/avatars/bars but are never real photos.
     aspect = w / max(float(h), 1.0)
     if aspect > 4.5 or aspect < 0.22:
         return False
     pad = 2 if min(h, w) < 40 else 4
-    inner = patch[pad:-pad, pad:-pad, :].astype(np.float32)
-    if inner.size == 0 or inner.shape[0] < 6 or inner.shape[1] < 6:
+    inner = patch[pad:-pad, pad:-pad, :3].astype(np.float32)
+    ih, iw = inner.shape[:2]
+    if inner.size == 0 or ih < 6 or iw < 6:
         return False
-    flat = inner.reshape(-1, 3)
-    color_std = float(np.mean(np.std(flat, axis=0)))
+
+    yy, xx = np.ogrid[:ih, :iw]
+    cy, cx = (ih - 1) / 2.0, (iw - 1) / 2.0
+    ry, rx = max(1.0, ih * 0.44), max(1.0, iw * 0.44)
+    inscribed = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+    core_flat = inner[inscribed] if int(np.count_nonzero(inscribed)) >= 16 else inner.reshape(-1, 3)
+
+    if _is_flat_two_tone_badge(core_flat):
+        return False
+
+    color_std = float(np.mean(np.std(core_flat, axis=0)))
     dx = np.max(np.abs(np.diff(inner, axis=1)), axis=2)
     dy = np.max(np.abs(np.diff(inner, axis=0)), axis=2)
     edge_density = float(np.mean(dx > 18.0) + np.mean(dy > 18.0)) / 2.0
 
-    quantized = (flat // 16).astype(np.int32)
+    quantized = (core_flat // 16).astype(np.int32)
     packed = quantized[:, 0] * 256 + quantized[:, 1] * 16 + quantized[:, 2]
     unique_buckets = int(np.unique(packed).size)
-    sec_std = _rgb_secondary_color_std(flat)
+    sec_std = _rgb_secondary_color_std(core_flat)
 
-    # Small square avatars (20-56 logical px) and dimmed modal avatars or tiny
-    # multi-color flag badges have fewer pixels / reduced contrast under scrims,
-    # so use calibrated bucket thresholds while requiring genuine multi-hue
-    # (non-1D) color spread.
-    logical_max = max(h, w) / max(dpi_scale, 1.0)
-    if logical_max <= 64.0:
+    logical_max = max(h, w) / max(eff_scale, 0.5)
+    if logical_max <= 68.0:
         if 0.75 <= aspect <= 1.35:
             if (
                 color_std >= 24.0
@@ -90,8 +158,7 @@ def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
                 and sec_std >= 11.0
             ):
                 return True
-            # Dimmed portrait avatars under a dark modal backdrop (mean lum < 110)
-            mean_lum = float(np.mean(flat))
+            mean_lum = float(np.mean(core_flat))
             if (
                 mean_lum < 110.0
                 and color_std >= 13.0
@@ -100,7 +167,6 @@ def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
                 and sec_std >= 6.5
             ):
                 return True
-        # Tiny multi-color flags / emblems (e.g. US flag 24x18 or 28x20)
         if (
             logical_max <= 44.0
             and 0.70 <= aspect <= 1.75
@@ -110,7 +176,7 @@ def _is_high_variance_visual(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
             and sec_std >= 16.0
         ):
             return True
-        if logical_max <= 56.0:
+        if logical_max <= 58.0:
             return False
 
     return (
@@ -127,32 +193,34 @@ def _is_circular_avatar(
     y: int,
     w: int,
     h: int,
+    dpi_scale: float = 1.0,
 ) -> bool:
     """
-    Detect circular avatars: square-ish IMAGE boxes whose 4 corners all match
-    the surrounding exterior background while differing from the interior center.
+    Detect true circular avatars/badges: near-square boxes (<= 136 logical px)
+    whose 4 outer bbox corners AND 45-degree exterior arc points (d = 0.105*min(w,h))
+    match the exterior background while differing from the interior center.
     """
-    if w < 24 or h < 24:
+    min_dim = min(w, h)
+    max_dim = max(w, h)
+    if min_dim < max(16, int(round(18 * min(1.0, dpi_scale)))):
+        return False
+    if max_dim > int(round(136 * max(1.0, dpi_scale))):
         return False
     aspect = w / max(float(h), 1.0)
-    if not (0.8 <= aspect <= 1.25):
+    if not (0.83 <= aspect <= 1.20):
         return False
 
     img_h, img_w = arr.shape[:2]
+    x2 = min(img_w - 1, x + w - 1)
+    y2 = min(img_h - 1, y + h - 1)
     corners = np.array(
-        [
-            arr[y, x],
-            arr[y, min(img_w - 1, x + w - 1)],
-            arr[min(img_h - 1, y + h - 1), x],
-            arr[min(img_h - 1, y + h - 1), min(img_w - 1, x + w - 1)],
-        ],
+        [arr[y, x], arr[y, x2], arr[y2, x], arr[y2, x2]],
         dtype=np.float32,
     )
     corner_med = np.median(corners, axis=0)
     if float(np.max(np.linalg.norm(corners - corner_med, axis=1))) > 18.0:
         return False
 
-    # If exterior pixels exist just outside the box, verify corners match exterior
     ext_samples: list[np.ndarray] = []
     if x > 0:
         ext_samples.append(arr[y, x - 1].astype(np.float32))
@@ -168,7 +236,22 @@ def _is_circular_avatar(
             return False
 
     center_px = arr[y + h // 2, x + w // 2].astype(np.float32)
-    return float(np.linalg.norm(center_px - corner_med)) >= 20.0
+    center_diff = float(np.linalg.norm(center_px - corner_med))
+    if center_diff < 20.0:
+        return False
+
+    d_arc = max(2, int(min_dim * 0.105))
+    diag_pts = [
+        arr[min(img_h - 1, y + d_arc), min(img_w - 1, x + d_arc)].astype(np.float32),
+        arr[min(img_h - 1, y + d_arc), max(0, x2 - d_arc)].astype(np.float32),
+        arr[max(0, y2 - d_arc), min(img_w - 1, x + d_arc)].astype(np.float32),
+        arr[max(0, y2 - d_arc), max(0, x2 - d_arc)].astype(np.float32),
+    ]
+    arc_tol = min(24.0, max(12.0, center_diff * 0.42))
+    outside_hits = sum(
+        1 for pt in diag_pts if float(np.linalg.norm(pt - corner_med)) <= arc_tol
+    )
+    return outside_hits >= 3
 
 
 def _max_foreground_component_x_span(active: np.ndarray) -> int:
@@ -228,8 +311,8 @@ def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     h, w, _ = patch.shape
     min_w_full = int(round(100 * dpi_scale))
     min_h_full = int(round(50 * dpi_scale))
-    min_w_spark = int(round(55 * dpi_scale))
-    min_h_spark = int(round(22 * dpi_scale))
+    min_w_spark = int(round(36 * dpi_scale))
+    min_h_spark = int(round(14 * dpi_scale))
     if w < min_w_spark or h < min_h_spark:
         return False
     is_compact_spark = w < min_w_full or h < min_h_full
@@ -237,10 +320,10 @@ def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     aspect = w / max(float(h), 1.0)
     if aspect < (1.5 if is_compact_spark else 1.25):
         return False
-    pad = 3 if is_compact_spark else 6
+    pad = 2 if is_compact_spark else 6
     inner = patch[pad:-pad, pad:-pad, :].astype(np.float32)
     inner_h, inner_w, _ = inner.shape
-    if inner_h < 12 or inner_w < 32:
+    if inner_h < 8 or inner_w < 24:
         return False
 
     # Background baseline via per-channel median of the interior
@@ -292,7 +375,80 @@ def _is_chart_region(patch: np.ndarray, dpi_scale: float = 1.0) -> bool:
     if float(max_comp_span) < float(inner_w) * 0.25:
         return False
 
+    # Reject 2D closed-polygon illustrations / perspective wireframes / multi-object
+    # artwork (e.g. court illustrations + tennis ball, isometric diagrams) so a 1D
+    # y(x) time-series spline tracer never destroys 2D graphics.
+    fg_dists = dist[active]
+    stroke_cut = max(24.0, float(np.percentile(fg_dists, 75)) * 0.55)
+    crisp_stroke = dist >= stroke_cut
+    multi_run_cols = 0
+    stroke_cols = 0
+    min_gap_rows = max(5, int(round(inner_h * 0.10)))
+    for cx in range(0, inner_w, max(1, inner_w // 48)):
+        col = crisp_stroke[:, cx]
+        if not np.any(col):
+            continue
+        stroke_cols += 1
+        runs = 0
+        in_run = False
+        gap_len = min_gap_rows
+        for val in col.tolist():
+            if val:
+                if not in_run and gap_len >= min_gap_rows:
+                    runs += 1
+                in_run = True
+                gap_len = 0
+            else:
+                in_run = False
+                gap_len += 1
+        if runs >= 2:
+            multi_run_cols += 1
+    if stroke_cols >= 8 and (multi_run_cols / float(stroke_cols)) >= 0.34:
+        return False
+
+    crisp_px = inner[crisp_stroke]
+    if crisp_px.shape[0] >= 24 and _rgb_secondary_color_std(crisp_px) >= 20.0:
+        return False
+
     return True
+
+
+def _is_2d_illustration_banner(
+    patch: np.ndarray,
+    dpi_scale: float = 1.0,
+) -> bool:
+    """
+    Detect custom 2D vector/graphic illustration banners (e.g. perspective sport
+    court + ball, hero onboarding artwork, map preview) that sit on a clean base
+    surface with multi-line geometric strokes and multi-hue accents, so they are
+    preserved intact as crisp IMAGE crops rather than shredded into stray contours.
+    """
+    h, w, _ = patch.shape
+    eff_s = max(0.65, dpi_scale)
+    if w < int(round(96 * eff_s)) or h < int(round(48 * eff_s)):
+        return False
+    aspect = float(w) / max(float(h), 1.0)
+    if not (1.15 <= aspect <= 4.5):
+        return False
+    inner = patch[3:-3, 3:-3, :3].astype(np.float32)
+    ih, iw = inner.shape[:2]
+    if ih < 20 or iw < 40:
+        return False
+    bg_med = np.median(inner.reshape(-1, 3), axis=0)
+    dist = np.linalg.norm(inner - bg_med, axis=2)
+    fg_mask = dist >= 28.0
+    fg_ratio = float(np.mean(fg_mask))
+    if not (0.03 <= fg_ratio <= 0.65):
+        return False
+    fg_px = inner[fg_mask]
+    if fg_px.shape[0] < 32:
+        return False
+    col_cov = float(np.mean(np.any(fg_mask, axis=0)))
+    if col_cov < 0.45:
+        return False
+    sec_std = _rgb_secondary_color_std(fg_px)
+    max_span = _max_foreground_component_x_span(fg_mask)
+    return sec_std >= 16.0 and float(max_span) >= float(iw) * 0.45
 
 
 def _estimate_corner_radius(
@@ -304,71 +460,114 @@ def _estimate_corner_radius(
     dpi_scale: float = 1.0,
 ) -> float:
     """
-    Estimate approximate corner radius by inspecting how far along the top-left
-    diagonal pixels match the exterior corner pixel instead of the interior fill.
-    Supports full circles and full pill radii at any DPI scale.
+    Sub-pixel 4-corner 2D exterior-area integral corner radius estimator:
+      A_corner(r) = (1 - pi/4) * r^2 = 0.214602 * r^2  =>  r = 2.158655 * sqrt(A_ext)
+    Evaluated across all 4 corners against true exterior background ring pixels.
     """
-    if w < 16 or h < 16:
+    if w < 12 or h < 12:
         return 0.0
-    half_min = min(w, h) // 2
-    max_r = min(max(28, int(round(36 * dpi_scale))), half_min)
+    img_h, img_w = arr.shape[:2]
+    x1 = max(0, min(img_w - 2, x))
+    y1 = max(0, min(img_h - 2, y))
+    x2 = max(x1 + 2, min(img_w, x + w))
+    y2 = max(y1 + 2, min(img_h, y + h))
+    bw, bh = x2 - x1, y2 - y1
+    half_min = min(bw, bh) // 2
+    max_r = min(max(24, int(round(36 * max(1.0, dpi_scale)))), half_min)
     if max_r < 2:
         return 0.0
 
-    corner_px = arr[y, x].astype(np.float32)
-    # Sample interior reference safely inside the corner arc
-    sample_d = min(half_min, max(4, min(max_r, w // 3, h // 3)))
-    inner_px = arr[y + sample_d, x + sample_d].astype(np.float32)
-    diff_inner = float(np.linalg.norm(corner_px - inner_px))
-    if diff_inner < 4.5:
-        return 0.0
-    step_thresh = min(11.0, max(3.5, diff_inner * 0.45))
+    farr = arr.astype(np.float32)
+    ins_y = min(half_min - 1, max(3, min(max_r // 2 + 2, bh // 3)))
+    ins_x = min(half_min - 1, max(3, min(max_r // 2 + 2, bw // 3)))
+    inner_core = farr[y1 + ins_y : y2 - ins_y, x1 + ins_x : x2 - ins_x].reshape(-1, 3)
+    if inner_core.shape[0] >= 8:
+        inner_px = np.median(inner_core, axis=0)
+    else:
+        inner_px = farr[y1 + bh // 2, x1 + bw // 2]
 
-    # Walk diagonal from (x, y) inward until pixel departs from exterior corner color
-    diag_steps = 0
-    for d in range(1, half_min):
-        px = arr[y + d, x + d].astype(np.float32)
-        if float(np.linalg.norm(px - corner_px)) < step_thresh:
-            diag_steps += 1
-        else:
-            break
+    corner_coords = [
+        (y1, x1, max(0, y1 - 2), max(0, x1 - 2), 1, 1),
+        (y1, x2 - 1, max(0, y1 - 2), min(img_w - 1, x2 + 1), 1, -1),
+        (y2 - 1, x1, min(img_h - 1, y2 + 1), max(0, x1 - 2), -1, 1),
+        (y2 - 1, x2 - 1, min(img_h - 1, y2 + 1), min(img_w - 1, x2 + 1), -1, -1),
+    ]
 
-    if diag_steps <= 0:
+    k_win = min(max_r, half_min)
+    corner_ests: list[float] = []
+    circle_corner_hits = 0
+    d_chk = max(2, int(min(bw, bh) * 0.108))
+
+    for cy_in, cx_in, cy_out, cx_out, sy, sx in corner_coords:
+        c_in_corner = farr[cy_in, cx_in]
+        c_out_corner = farr[cy_out, cx_out]
+        ext_col = (
+            c_in_corner
+            if float(np.linalg.norm(c_in_corner - inner_px)) >= float(np.linalg.norm(c_out_corner - inner_px))
+            else c_out_corner
+        )
+        diff_ie = float(np.linalg.norm(inner_px - ext_col))
+        if diff_ie < 4.5:
+            continue
+
+        if d_chk < half_min:
+            pt_45 = farr[cy_in + sy * d_chk, cx_in + sx * d_chk]
+            if float(np.linalg.norm(pt_45 - ext_col)) <= max(8.0, diff_ie * 0.42):
+                circle_corner_hits += 1
+
+        ys_idx = [cy_in + sy * i for i in range(k_win)]
+        xs_idx = [cx_in + sx * j for j in range(k_win)]
+        block = farr[np.ix_(ys_idx, xs_idx)]
+
+        d_ext = np.linalg.norm(block - ext_col, axis=2)
+        d_in = np.linalg.norm(block - inner_px, axis=2)
+        w_ext = np.clip((d_in - d_ext) / max(diff_ie, 1e-3) * 0.5 + 0.5, 0.0, 1.0)
+        w_ext = np.where(d_ext <= max(10.0, diff_ie * 0.58), w_ext, 0.0)
+
+        active_c = w_ext >= 0.25
+        if not active_c[0, 0]:
+            corner_ests.append(0.0)
+            continue
+
+        comp = np.zeros((k_win, k_win), dtype=bool)
+        comp[0, 0] = True
+        q_pts: deque[tuple[int, int]] = deque([(0, 0)])
+        while q_pts:
+            ui, vi = q_pts.popleft()
+            for du, dv in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+                nu, nv = ui + du, vi + dv
+                if 0 <= nu < k_win and 0 <= nv < k_win and not comp[nu, nv] and active_c[nu, nv]:
+                    comp[nu, nv] = True
+                    q_pts.append((nu, nv))
+
+        area_ext = float(np.sum(w_ext[comp]))
+        r_area = 2.158655 * float(np.sqrt(max(0.0, area_ext)))
+
+        diag_steps = 0
+        for d in range(k_win):
+            if comp[d, d] and w_ext[d, d] >= 0.35:
+                diag_steps += 1
+            else:
+                break
+        r_diag = (diag_steps / 0.29289) if diag_steps >= 1 else 0.0
+        r_est = 0.65 * r_area + 0.35 * r_diag if r_diag > 0 else r_area
+        corner_ests.append(r_est)
+
+    if not corner_ests:
         return 0.0
-    # For a circle of radius r, diagonal distance from corner to arc is r * (1 - 1/sqrt(2)) ≈ 0.293 * r
-    estimated = diag_steps / 0.293
-    # Snap near-full circles and full pills cleanly to half their short edge,
-    # BUT verify all 4 corners on near-square icons/cards so rounded squares
-    # (e.g. 39x39 PulseAI logo with r=9) are NEVER falsely converted to circles.
-    if estimated >= float(half_min) * 0.72:
-        aspect = float(w) / max(float(h), 1.0)
-        if 0.78 <= aspect <= 1.28:
-            d_chk = max(2, int(round(min(w, h) * 0.132)))
-            if d_chk < half_min:
-                diag_pts = [
-                    arr[y + d_chk, x + d_chk].astype(np.float32),
-                    arr[y + d_chk, x + w - 1 - d_chk].astype(np.float32),
-                    arr[y + h - 1 - d_chk, x + d_chk].astype(np.float32),
-                    arr[y + h - 1 - d_chk, x + w - 1 - d_chk].astype(np.float32),
-                ]
-                ext_corners = [
-                    arr[y, x].astype(np.float32),
-                    arr[y, x + w - 1].astype(np.float32),
-                    arr[y + h - 1, x].astype(np.float32),
-                    arr[y + h - 1, x + w - 1].astype(np.float32),
-                ]
-                circle_corner_hits = sum(
-                    1
-                    for dp, ec in zip(diag_pts, ext_corners)
-                    if float(np.linalg.norm(dp - ec)) < step_thresh
-                )
-                if circle_corner_hits < 3:
-                    # Confirmed rounded-square, NOT a true circle
-                    return float(
-                        min(max_r, max(4.0, round(min(estimated, half_min * 0.56) / 2.0) * 2.0))
-                    )
-        return float(round(min(w, h) / 2.0, 2))
-    return float(min(max_r, round(estimated / 2.0) * 2.0))
+
+    sorted_r = sorted(corner_ests)
+    rep_r = sorted_r[min(len(sorted_r) - 1, (len(sorted_r) * 3) // 4)]
+    if rep_r < 1.6:
+        return 0.0
+
+    if rep_r >= float(half_min) * 0.72:
+        aspect = float(bw) / max(float(bh), 1.0)
+        if 0.78 <= aspect <= 1.28 and circle_corner_hits < 3:
+            return float(min(max_r, max(4.0, round(min(rep_r, half_min * 0.52)))))
+        return float(round(min(bw, bh) / 2.0, 2))
+
+    return float(min(max_r, round(rep_r)))
 
 
 def _is_solid_flat_rect(patch: np.ndarray) -> bool:
@@ -721,12 +920,13 @@ def _extract_divider_lines(
     dividers: list[DetectedElement] = []
     idx = 0
 
-    # Horizontal divider lines: thin 1-3px stripe contrasting (>= 12.0 RGB) with both above & below
+    # Horizontal divider lines: thin 1-3px stripe contrasting (>= 12.0 RGB globally,
+    # or >= 5.5 RGB for subtle #EFF3F6/#F1F5F9 inner-card list row dividers)
     if h >= 8 and w >= 60:
         h_mask = np.zeros((h, w), dtype=np.uint8)
-        diff_up2 = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2) >= 12.0
-        diff_dn2 = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2) >= 12.0
-        h_mask[2:-2, :] = np.where(diff_up2 & diff_dn2, 255, 0).astype(np.uint8)
+        up_delta = np.max(np.abs(farr[2:-2, :] - farr[:-4, :]), axis=2)
+        dn_delta = np.max(np.abs(farr[2:-2, :] - farr[4:, :]), axis=2)
+        h_mask[2:-2, :] = np.where((up_delta >= 5.5) & (dn_delta >= 5.5), 255, 0).astype(np.uint8)
 
         h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
         h_opened = cv2.morphologyEx(h_mask, cv2.MORPH_OPEN, h_kernel)
@@ -742,8 +942,34 @@ def _extract_divider_lines(
             lh = int(stats[label, cv2.CC_STAT_HEIGHT])
             if not (1 <= lh <= 3 and lw >= 60):
                 continue
-            if lw < min_horiz_w and not _divider_flush_with_container(
-                float(lx), float(ly), float(lw), container_boxes
+            is_inner_card_div = any(
+                cb.width >= 100.0
+                and cb.height >= 60.0
+                and cb.y + 12.0 <= float(ly) <= cb.y2 - 12.0
+                and float(lx) >= cb.x - 4.0
+                and float(lx + lw) <= cb.x2 + 4.0
+                and float(lw) >= cb.width * 0.72
+                for cb in container_boxes
+            )
+            band_strength = (
+                float(
+                    np.median(
+                        np.minimum(
+                            up_delta[max(0, ly - 2) : min(h - 4, ly - 2 + lh), lx : lx + lw],
+                            dn_delta[max(0, ly - 2) : min(h - 4, ly - 2 + lh), lx : lx + lw],
+                        )
+                    )
+                )
+                if (2 <= ly <= h - 3)
+                else 12.0
+            )
+            if band_strength < (5.5 if is_inner_card_div else 12.0):
+                continue
+            if lw < min_horiz_w and not (
+                is_inner_card_div
+                or _divider_flush_with_container(
+                    float(lx), float(ly), float(lw), container_boxes
+                )
             ):
                 continue
             if _divider_overlaps_ocr_band(
@@ -1496,81 +1722,94 @@ def _extract_grouped_micro_icons(
     arr: np.ndarray,
     dpi_scale: float,
     existing_boxes: list[BoundingBox],
+    ocr_boxes: Sequence[BoundingBox] = (),
 ) -> list[DetectedElement]:
     """
-    Group closely spaced thin strokes (width/height < 16px individually, e.g.
-    3-bar Analytics icon, 4-bar status Signal icon, Contactless waves, small
-    dropdown chevrons) into unified ICON bounding boxes using local contrast
-    and compact morphological grouping.
+    Detect standalone small icons (< 16px, e.g. bottom tab icons, search magnifier)
+    AND group closely spaced multi-stroke micro-icons (e.g. 4-bar Signal, Wi-Fi
+    arcs + dot, Battery body + cap, 3-bar Analytics, Contactless waves) while
+    masking OCR text boxes BEFORE grouping so tab icons never fuse into their
+    labels and adjacent status-bar icons never fuse into one rejected wide strip.
     """
     import cv2  # type: ignore[import-not-found]
 
     img_h, img_w = arr.shape[:2]
-    k_bg = max(15, int(round(17 * dpi_scale)) | 1)
+    eff_s = max(0.65, dpi_scale)
+    k_bg = max(15, int(round(17 * eff_s)) | 1)
     bg_est = cv2.medianBlur(arr, min(k_bg, 51))
     diff = np.linalg.norm(arr.astype(np.float32) - bg_est.astype(np.float32), axis=2)
-    # Use a slightly lower contrast gate on 1x desktop UIs so subtle #94A3B8
-    # icons (search magnifier, calendar, dropdown chevrons, sort ↕, ⋮ menu) are caught.
-    fg_thresh = 18.0 if dpi_scale <= 1.25 else 24.0
+    fg_thresh = 16.0 if dpi_scale <= 1.25 else 24.0
     fg = (diff >= fg_thresh).astype(np.uint8) * 255
-    # Capture dimmer status-bar signal bars (e.g. dimmed modal backdrop on Swap)
-    if img_h > img_w * 1.4:
+    if img_h > img_w * 1.35:
         sb_h = max(16, int(img_h * 0.055))
-        fg[:sb_h, :] = np.where(diff[:sb_h, :] >= 16.0, 255, fg[:sb_h, :]).astype(np.uint8)
+        fg[:sb_h, :] = np.where(diff[:sb_h, :] >= 15.0, 255, fg[:sb_h, :]).astype(np.uint8)
 
-    # Keep only small individual stroke components (thin bars, arcs, dots)
+    for ob in ocr_boxes:
+        ox1 = max(0, int(round(ob.x)) - 2)
+        oy1 = max(0, int(round(ob.y)) - 2)
+        ox2 = min(img_w, int(round(ob.x2)) + 2)
+        oy2 = min(img_h, int(round(ob.y2)) + 2)
+        if ox2 > ox1 and oy2 > oy1:
+            fg[oy1:oy2, ox1:ox2] = 0
+
+    viewport_boxes = [
+        eb
+        for eb in existing_boxes
+        if eb.width >= img_w * 0.85 and eb.height >= img_h * 0.85
+    ]
+
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg)
-    max_stroke_w = max(20, int(round(18 * dpi_scale)))
-    max_stroke_h = max(34, int(round(32 * dpi_scale)))
+    max_stroke_w = max(22, int(round(20 * eff_s)))
+    max_stroke_h = max(34, int(round(32 * eff_s)))
     small_mask = np.zeros((img_h, img_w), dtype=np.uint8)
     for lbl in range(1, num_labels):
         cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if 2 <= cw <= max_stroke_w and 2 <= ch <= max_stroke_h and area >= 4:
-            # Focus on components that were too small for standard min_width=16
-            if cw < 16 or ch < 16:
+        if 1 <= cw <= max_stroke_w and 1 <= ch <= max_stroke_h and area >= 3:
+            if cw < 18 or ch < 18:
                 small_mask[labels == lbl] = 255
 
     if int(np.count_nonzero(small_mask)) == 0:
         return []
 
-    gap_x = max(7, int(round(7 * dpi_scale)) | 1)
-    gap_y = max(5, int(round(5 * dpi_scale)) | 1)
+    gap_x = max(7, int(round(7 * eff_s)) | 1)
+    gap_y = max(5, int(round(5 * eff_s)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_x, gap_y))
     grouped = cv2.dilate(small_mask, kernel, iterations=1)
 
     g_num, _, g_stats, _ = cv2.connectedComponentsWithStats(grouped)
-    min_icon = max(7, int(round(8 * dpi_scale)))
-    max_icon = max(38, int(round(38 * dpi_scale)))
+    min_icon = max(6, int(round(8 * eff_s)))
+    max_icon = max(38, int(round(38 * max(1.0, dpi_scale))))
     pad_x = gap_x // 2
     pad_y = gap_y // 2
 
     micro_icons: list[DetectedElement] = []
     idx = 0
-    for lbl in range(1, g_num):
-        gx = max(0, int(g_stats[lbl, cv2.CC_STAT_LEFT]) + pad_x - 1)
-        gy = max(0, int(g_stats[lbl, cv2.CC_STAT_TOP]) + pad_y - 1)
-        gw = max(1, int(g_stats[lbl, cv2.CC_STAT_WIDTH]) - 2 * pad_x + 2)
-        gh = max(1, int(g_stats[lbl, cv2.CC_STAT_HEIGHT]) - 2 * pad_y + 2)
+
+    def _try_emit(gx: int, gy: int, gw: int, gh: int) -> None:
+        nonlocal idx
         if gx + gw > img_w:
             gw = img_w - gx
         if gy + gh > img_h:
             gh = img_h - gy
         if not (min_icon <= gw <= max_icon and min_icon <= gh <= max_icon):
-            continue
+            return
         aspect = gw / max(float(gh), 1.0)
-        if not (0.28 <= aspect <= 2.2):
-            continue
+        if not (0.28 <= aspect <= 2.45):
+            return
+        for vb in viewport_boxes:
+            near_vx = abs(gx - vb.x) <= 4.0 or abs((gx + gw) - vb.x2) <= 4.0
+            near_vy = abs(gy - vb.y) <= 4.0 or abs((gy + gh) - vb.y2) <= 4.0
+            if near_vx and near_vy:
+                return
 
-        # Must contain multiple stroke pixels (avoid random 1-dot noise)
         sub_mask = small_mask[gy : gy + gh, gx : gx + gw]
         if float(np.mean(sub_mask > 0)) < 0.08:
-            continue
+            return
 
         cand = BoundingBox(x=float(gx), y=float(gy), width=float(gw), height=float(gh))
-        # Skip if already represented by an existing icon/small box
-        overlaps_existing = False
+        total_inter = 0.0
         for eb in existing_boxes:
             if eb.width > max_icon * 1.6 and eb.height > max_icon * 1.6:
                 continue
@@ -1579,20 +1818,47 @@ def _extract_grouped_micro_icons(
             if ix2 > ix1 and iy2 > iy1:
                 inter = (ix2 - ix1) * (iy2 - iy1)
                 if inter / max(min(cand.area, eb.area), 1.0) >= 0.40:
-                    overlaps_existing = True
-                    break
-        if overlaps_existing:
-            continue
+                    return
+                total_inter += inter
+        if total_inter / max(cand.area, 1.0) >= 0.40:
+            return
 
         micro_icons.append(
             DetectedElement(
                 id=f"micon-{idx}",
                 kind="ICON",
                 bounds=cand,
-                confidence=0.82,
+                confidence=0.83,
             )
         )
         idx += 1
+
+    for lbl in range(1, g_num):
+        gx = max(0, int(g_stats[lbl, cv2.CC_STAT_LEFT]) + pad_x - 1)
+        gy = max(0, int(g_stats[lbl, cv2.CC_STAT_TOP]) + pad_y - 1)
+        gw = max(1, int(g_stats[lbl, cv2.CC_STAT_WIDTH]) - 2 * pad_x + 2)
+        gh = max(1, int(g_stats[lbl, cv2.CC_STAT_HEIGHT]) - 2 * pad_y + 2)
+        if gw > gh * 2.35 and gh <= int(round(22 * max(1.0, dpi_scale))):
+            strip = small_mask[gy : min(img_h, gy + gh), gx : min(img_w, gx + gw)]
+            col_on = np.any(strip > 0, axis=0)
+            seg_s: Optional[int] = None
+            blank_run = 0
+            for cx in range(col_on.size):
+                if col_on[cx]:
+                    if seg_s is None:
+                        seg_s = cx
+                    blank_run = 0
+                elif seg_s is not None:
+                    blank_run += 1
+                    if blank_run >= 3:
+                        seg_e = cx - blank_run
+                        _try_emit(gx + seg_s, gy, seg_e - seg_s + 1, gh)
+                        seg_s = None
+                        blank_run = 0
+            if seg_s is not None:
+                _try_emit(gx + seg_s, gy, col_on.size - seg_s, gh)
+        else:
+            _try_emit(gx, gy, gw, gh)
 
     return micro_icons
 
@@ -1929,7 +2195,9 @@ class OpenCVContourDetector(ElementDetector):
         arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
         img_h, img_w, _ = arr.shape
         canvas_area = float(img_w * img_h)
-        dpi_scale = _estimate_dpi_scale(img_w, img_h)
+        dpi_scale = _estimate_dpi_scale(img_w, img_h, ocr_regions=ocr_regions)
+        eff_min_w = max(8, int(round(self.min_width * min(1.0, dpi_scale))))
+        eff_min_h = max(8, int(round(self.min_height * min(1.0, dpi_scale))))
 
         border_pixels = np.concatenate(
             [
@@ -1957,7 +2225,7 @@ class OpenCVContourDetector(ElementDetector):
         for x, y, w, h in sorted(
             raw_boxes, key=lambda b: (b[1], b[0], -b[2] * b[3])
         ):
-            if w < self.min_width or h < self.min_height:
+            if w < eff_min_w or h < eff_min_h:
                 continue
             if (w * h) / max(canvas_area, 1.0) >= self.max_canvas_coverage:
                 continue
@@ -1965,7 +2233,7 @@ class OpenCVContourDetector(ElementDetector):
             x, y, w, h = _trim_canvas_bleed(arr, x, y, w, h, canvas_bg_rgb)
             x, y, w, h = _refine_card_bounds(arr, x, y, w, h)
             x, y, w, h = _snap_card_to_outer_border(arr, x, y, w, h, dpi_scale=dpi_scale)
-            if w < self.min_width or h < self.min_height:
+            if w < eff_min_w or h < eff_min_h:
                 continue
 
             key = (x, y, w, h)
@@ -1985,6 +2253,7 @@ class OpenCVContourDetector(ElementDetector):
             patch = arr[y : y + h, x : x + w]
             in_mobile_status_bar = img_h > img_w * 1.4 and y < int(img_h * 0.055)
 
+            is_illust = False
             if idx in grid_indices:
                 kind: ElementKind = "CONTAINER"
             else:
@@ -2042,8 +2311,19 @@ class OpenCVContourDetector(ElementDetector):
                     arr, x, y, w, h, dpi_scale=dpi_scale
                 ):
                     kind = "INPUT"
+                if (
+                    kind in ("CONTAINER", "BUTTON")
+                    and not has_ocr_child
+                    and not in_mobile_status_bar
+                    and (w * h) < canvas_area * 0.45
+                    and _is_2d_illustration_banner(patch, dpi_scale=dpi_scale)
+                ):
+                    kind = "IMAGE"
+                    is_illust = True
 
-            if kind == "IMAGE" and _is_circular_avatar(arr, x, y, w, h):
+            if kind == "IMAGE" and not is_illust and _is_circular_avatar(
+                arr, x, y, w, h, dpi_scale=dpi_scale
+            ):
                 radius = float(min(w, h)) / 2.0
             else:
                 radius = _estimate_corner_radius(arr, x, y, w, h, dpi_scale=dpi_scale)
@@ -2060,6 +2340,7 @@ class OpenCVContourDetector(ElementDetector):
                     ),
                     confidence=0.85,
                     corner_radius=radius if radius > 0 else None,
+                    is_illustration=is_illust,
                 )
             )
 
@@ -2073,7 +2354,7 @@ class OpenCVContourDetector(ElementDetector):
                 arr, container_boxes=container_boxes, ocr_boxes=ocr_boxes
             )
             micro_icons = _extract_grouped_micro_icons(
-                arr, dpi_scale, [el.bounds for el in elements]
+                arr, dpi_scale, [el.bounds for el in elements], ocr_boxes=ocr_boxes
             )
             donut_charts = _extract_donut_charts(arr, dpi_scale)
             candlestick_charts = _extract_candlestick_charts(arr, dpi_scale, elements)
@@ -2234,7 +2515,7 @@ class OmniParserDetector(ElementDetector):
 
         self._onnx_session = ort.InferenceSession(
             self.model_path,
-            providers=["CPUExecutionProvider"],
+            providers=resolve_device().onnx_providers_list(),
         )
         return self._onnx_session
 
@@ -2399,3 +2680,344 @@ class OmniParserDetector(ElementDetector):
                 )
 
         return elements
+
+
+def apply_photo_protection(
+    elements: Sequence[DetectedElement],
+    ocr_regions: Sequence[OCRRegion] = (),
+    *,
+    containment_threshold: float = 0.70,
+    canvas_width: Optional[int] = None,
+    canvas_height: Optional[int] = None,
+    max_photo_ocr_lines: int = 3,
+    full_arr: Optional[np.ndarray] = None,
+    dpi_scale: float = 1.0,
+) -> tuple[list[DetectedElement], list[OCRRegion]]:
+    """
+    Photo Protection Rule:
+    Suppress all interior contours, cards, buttons, inputs, vector icons, and
+    OCR text boxes that fall strictly inside any verified `IMAGE` region so
+    product photos, hero visuals, and avatars remain intact atomic `IMAGE`
+    nodes with zero interior shredding.
+    """
+    canvas_area = (
+        float(canvas_width * canvas_height)
+        if canvas_width and canvas_height and canvas_width > 0 and canvas_height > 0
+        else None
+    )
+
+    def _demote_image_to_container(elem: DetectedElement) -> DetectedElement:
+        new_r = elem.corner_radius
+        if full_arr is not None:
+            est_r = _estimate_corner_radius(
+                full_arr,
+                int(round(elem.bounds.x)),
+                int(round(elem.bounds.y)),
+                max(1, int(round(elem.bounds.width))),
+                max(1, int(round(elem.bounds.height))),
+                dpi_scale=dpi_scale,
+            )
+            new_r = est_r if est_r > 0 else None
+        elif (
+            new_r is not None
+            and new_r >= min(elem.bounds.width, elem.bounds.height) * 0.42
+            and max(elem.bounds.width, elem.bounds.height) > 136.0
+        ):
+            new_r = 16.0
+        return elem.model_copy(
+            update={"kind": "CONTAINER", "corner_radius": new_r, "is_illustration": False}
+        )
+
+    normalized_elements: list[DetectedElement] = []
+    verified_image_boxes: list[BoundingBox] = []
+    for el in elements:
+        if el.kind != "IMAGE":
+            normalized_elements.append(el)
+            continue
+        if canvas_area is not None and (el.bounds.area / canvas_area) >= 0.72:
+            normalized_elements.append(_demote_image_to_container(el))
+            continue
+        ocr_inside = sum(
+            1
+            for reg in ocr_regions
+            if containment_ratio(reg.bounds, el.bounds) >= containment_threshold
+        )
+        if ocr_inside >= max_photo_ocr_lines:
+            normalized_elements.append(_demote_image_to_container(el))
+            continue
+        normalized_elements.append(el)
+        verified_image_boxes.append(el.bounds)
+
+    if not verified_image_boxes:
+        return normalized_elements, list(ocr_regions)
+
+    protected_elements: list[DetectedElement] = []
+    for el in normalized_elements:
+        if el.kind == "IMAGE":
+            # Also suppress smaller shredded IMAGE fragments strictly inside a larger IMAGE
+            inside_larger_photo = any(
+                ib is not el.bounds
+                and containment_ratio(el.bounds, ib) >= containment_threshold
+                and el.bounds.area < ib.area * 0.85
+                for ib in verified_image_boxes
+            )
+            if not inside_larger_photo:
+                protected_elements.append(el)
+            continue
+        inside_photo = any(
+            containment_ratio(el.bounds, ib) >= containment_threshold
+            and el.bounds.area < ib.area * 0.92
+            for ib in verified_image_boxes
+        )
+        if not inside_photo:
+            protected_elements.append(el)
+
+    protected_ocr: list[OCRRegion] = []
+    for reg in ocr_regions:
+        inside_photo = any(
+            containment_ratio(reg.bounds, ib) >= containment_threshold
+            for ib in verified_image_boxes
+        )
+        if not inside_photo:
+            protected_ocr.append(reg)
+
+    return protected_elements, protected_ocr
+
+
+def detect_full_bleed_surface_bands(
+    arr: np.ndarray,
+    canvas_bg_rgb: tuple[int, int, int],
+    *,
+    min_height_ratio: float = 0.18,
+    min_color_delta: float = 14.0,
+) -> list[DetectedElement]:
+    """
+    Detect full-width horizontal surface bands (e.g. elevated bottom sheets,
+    split hero/content sections, or full-bleed footers) whose left and right
+    margins share a uniform background color distinct from `canvas_bg_rgb`.
+    Works generically across any mobile or desktop resolution and light/dark theme.
+    """
+    h, w = arr.shape[:2]
+    if h < 120 or w < 120:
+        return []
+
+    margin = max(4, min(14, int(w * 0.015)))
+    bg = np.array(canvas_bg_rgb, dtype=np.float32)
+
+    left_med = np.median(arr[:, :margin, :3].astype(np.float32), axis=1)
+    right_med = np.median(arr[:, w - margin :, :3].astype(np.float32), axis=1)
+    # Row has a uniform full-bleed surface when left and right margins agree
+    lr_diff = np.linalg.norm(left_med - right_med, axis=1)
+    row_color = 0.5 * (left_med + right_med)
+    bg_diff = np.linalg.norm(row_color - bg, axis=1)
+    is_alt_surface = (lr_diff <= 10.0) & (bg_diff >= min_color_delta)
+
+    min_band_h = max(48, int(round(h * min_height_ratio)))
+    bands: list[DetectedElement] = []
+    band_idx = 0
+    y = 0
+    while y < h:
+        if not is_alt_surface[y]:
+            y += 1
+            continue
+        start = y
+        ref_col = row_color[y]
+        while (
+            y < h
+            and is_alt_surface[y]
+            and float(np.linalg.norm(row_color[y] - ref_col)) <= 12.0
+        ):
+            y += 1
+        end = y
+        bh = end - start
+        if bh < min_band_h or bh >= int(h * 0.92):
+            continue
+
+        # Estimate rounded top corners if top-left/top-right pixels still match upper backdrop
+        corner_r = 0.0
+        if start >= 4:
+            upper_col = row_color[start - 2]
+            band_col = np.median(row_color[start:end], axis=0)
+            if float(np.linalg.norm(upper_col - band_col)) >= min_color_delta:
+                # Scan downward along x=1 from `start` to measure rounded corner inset
+                r_probe = 0
+                max_r = min(48, bh // 4, w // 8)
+                for dy in range(max_r):
+                    px_l = arr[start + dy, 1, :3].astype(np.float32)
+                    px_r = arr[start + dy, w - 2, :3].astype(np.float32)
+                    if (
+                        float(np.linalg.norm(px_l - upper_col)) < float(np.linalg.norm(px_l - band_col))
+                        and float(np.linalg.norm(px_r - upper_col)) < float(np.linalg.norm(px_r - band_col))
+                    ):
+                        r_probe = dy + 1
+                    else:
+                        break
+                if r_probe >= 4:
+                    corner_r = float(min(40, r_probe))
+
+        bands.append(
+            DetectedElement(
+                id=f"band-{band_idx}",
+                kind="CONTAINER",
+                bounds=BoundingBox(
+                    x=0.0,
+                    y=float(start),
+                    width=float(w),
+                    height=float(bh),
+                ),
+                confidence=0.90,
+                corner_radius=corner_r if corner_r > 0 else None,
+            )
+        )
+        band_idx += 1
+
+    return bands
+
+
+class SAM2BoxRefiner:
+    """
+    Pixel-exact box refinement layer under `SemanticLayoutPlanner`.
+    Uses a local `SAM 2.1 Tiny` ONNX mask predictor (honoring
+    `resolve_device().onnx_providers_list()`) when `SNAPFIGMA_SAM2_ONNX_PATH`
+    is configured, and falls back to deterministic Sobel edge-snapping within a
+    ±12px band when ONNX weights are not present.
+    """
+
+    def __init__(
+        self,
+        *,
+        onnx_model_path: Optional[str] = None,
+        mask_fn: Optional[object] = None,
+        snap_band_px: int = 12,
+    ) -> None:
+        self.onnx_model_path = onnx_model_path or os.environ.get(
+            "SNAPFIGMA_SAM2_ONNX_PATH", ""
+        ).strip()
+        self._mask_fn = mask_fn
+        self.snap_band_px = max(2, int(snap_band_px))
+        self._session: Optional[object] = None
+
+    def _run_sam2_mask(
+        self,
+        arr: np.ndarray,
+        box: BoundingBox,
+    ) -> Optional[np.ndarray]:
+        if callable(self._mask_fn):
+            mask = self._mask_fn(arr, box)
+            if isinstance(mask, np.ndarray) and mask.shape[:2] == arr.shape[:2]:
+                return mask.astype(bool)
+            return None
+
+        if not self.onnx_model_path or not os.path.exists(self.onnx_model_path):
+            return None
+
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+
+            if self._session is None:
+                self._session = ort.InferenceSession(
+                    self.onnx_model_path,
+                    providers=resolve_device().onnx_providers_list(),
+                )
+            h, w = arr.shape[:2]
+            inp_img = np.transpose(arr.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
+            inp_box = np.array(
+                [[box.x, box.y, box.x2, box.y2]], dtype=np.float32
+            )
+            inputs = {i.name for i in self._session.get_inputs()}  # type: ignore[attr-defined]
+            feed: dict[str, np.ndarray] = {}
+            if "image" in inputs:
+                feed["image"] = inp_img
+            if "box" in inputs:
+                feed["box"] = inp_box
+            elif "boxes" in inputs:
+                feed["boxes"] = inp_box[None, ...]
+            if not feed:
+                return None
+            out = self._session.run(None, feed)[0]  # type: ignore[attr-defined]
+            mask = np.squeeze(out) > 0.0
+            if mask.shape == (h, w):
+                return mask
+        except Exception:
+            return None
+        return None
+
+    def _snap_box_to_edges(self, arr: np.ndarray, box: BoundingBox) -> BoundingBox:
+        """
+        Deterministically tighten an approximate VLM box to the strongest nearby
+        horizontal/vertical gradient edge within `±self.snap_band_px`.
+        """
+        h, w = arr.shape[:2]
+        gray = (
+            0.299 * arr[:, :, 0].astype(np.float32)
+            + 0.587 * arr[:, :, 1].astype(np.float32)
+            + 0.114 * arr[:, :, 2].astype(np.float32)
+        )
+        gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+        gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+
+        x1 = max(0, min(w - 1, int(round(box.x))))
+        y1 = max(0, min(h - 1, int(round(box.y))))
+        x2 = max(x1 + 1, min(w, int(round(box.x2))))
+        y2 = max(y1 + 1, min(h, int(round(box.y2))))
+        band = min(self.snap_band_px, max(2, min(x2 - x1, y2 - y1) // 4))
+
+        def _snap_x(cx: int) -> int:
+            lo = max(0, cx - band)
+            hi = min(w - 1, cx + band)
+            col_strength = np.mean(gx[y1:y2, lo : hi + 1], axis=0)
+            if col_strength.size == 0 or float(np.max(col_strength)) < 12.0:
+                return cx
+            return lo + int(np.argmax(col_strength))
+
+        def _snap_y(cy: int) -> int:
+            lo = max(0, cy - band)
+            hi = min(h - 1, cy + band)
+            row_strength = np.mean(gy[lo : hi + 1, x1:x2], axis=1)
+            if row_strength.size == 0 or float(np.max(row_strength)) < 12.0:
+                return cy
+            return lo + int(np.argmax(row_strength))
+
+        nx1 = _snap_x(x1)
+        nx2 = _snap_x(min(w - 1, x2))
+        ny1 = _snap_y(y1)
+        ny2 = _snap_y(min(h - 1, y2))
+        if nx2 <= nx1 + 4 or ny2 <= ny1 + 4:
+            return box
+        return BoundingBox(
+            x=round(float(nx1), 2),
+            y=round(float(ny1), 2),
+            width=round(float(nx2 - nx1), 2),
+            height=round(float(ny2 - ny1), 2),
+        )
+
+    def refine_box(self, arr: np.ndarray, box: BoundingBox) -> BoundingBox:
+        mask = self._run_sam2_mask(arr, box)
+        if mask is not None:
+            ys, xs = np.nonzero(mask)
+            if ys.size >= 16:
+                x1, x2 = int(xs.min()), int(xs.max()) + 1
+                y1, y2 = int(ys.min()), int(ys.max()) + 1
+                if x2 > x1 + 2 and y2 > y1 + 2:
+                    return BoundingBox(
+                        x=round(float(x1), 2),
+                        y=round(float(y1), 2),
+                        width=round(float(x2 - x1), 2),
+                        height=round(float(y2 - y1), 2),
+                    )
+        return self._snap_box_to_edges(arr, box)
+
+    def refine_elements(
+        self,
+        image: Image.Image,
+        elements: Sequence[DetectedElement],
+    ) -> list[DetectedElement]:
+        arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        refined: list[DetectedElement] = []
+        for el in elements:
+            if el.kind in ("IMAGE", "CONTAINER"):
+                new_box = self.refine_box(arr, el.bounds)
+                refined.append(el.model_copy(update={"bounds": new_box}))
+            else:
+                refined.append(el)
+        return refined

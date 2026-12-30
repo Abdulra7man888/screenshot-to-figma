@@ -97,3 +97,52 @@ def test_bezier_vectorizer_emits_smooth_cubic_curves_for_curved_icon() -> None:
     svg, fg_hex = res
     assert " C " in svg
     assert fg_hex == "#38BDF8"
+
+
+def test_siglip_icon_matcher_cosine_threshold_and_no_fallback(tmp_path) -> None:
+    from vision_pipeline.icon_matcher import (
+        SigLIPIconMatcher,
+        build_icon_index,
+        match_lucide_icon,
+    )
+
+    def toy_embed(patch: np.ndarray) -> np.ndarray:
+        # Simple deterministic 4D embedding based on mean RGB + contrast
+        rgb = patch.astype(np.float32)
+        return np.array(
+            [
+                float(np.mean(rgb[:, :, 0])),
+                float(np.mean(rgb[:, :, 1])),
+                float(np.mean(rgb[:, :, 2])),
+                float(np.std(rgb)),
+            ],
+            dtype=np.float32,
+        )
+
+    idx_path = tmp_path / "icon_index.npz"
+    build_icon_index(idx_path, embed_fn=toy_embed, icon_names=["plus", "bell", "home"])
+    assert idx_path.exists()
+
+    # Exact match vector -> cosine similarity = 1.0 >= 0.82 -> returns matched Lucide SVG
+    matcher_hit = SigLIPIconMatcher(
+        names=["plus", "bell"],
+        embeddings=np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32),
+        embed_fn=lambda _p: np.array([0.99, 0.05, 0.0, 0.0], dtype=np.float32),
+        min_score=0.82,
+    )
+    patch = np.full((32, 32, 3), 255, dtype=np.uint8)
+    patch[8:24, 14:18] = (37, 99, 235)
+    hit = match_lucide_icon(patch, (255, 255, 255), siglip_matcher=matcher_hit)
+    assert hit is not None
+    assert hit.icon_name == "plus"
+    assert hit.score >= 0.82
+
+    # Low cosine similarity (< 0.82) -> MUST return None (never search/menu/circle)
+    matcher_miss = SigLIPIconMatcher(
+        names=["plus", "bell"],
+        embeddings=np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32),
+        embed_fn=lambda _p: np.array([0.3, 0.3, 0.9, 0.1], dtype=np.float32),
+        min_score=0.82,
+    )
+    miss = match_lucide_icon(patch, (255, 255, 255), siglip_matcher=matcher_miss)
+    assert miss is None

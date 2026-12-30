@@ -50,6 +50,80 @@
         outline-offset: -1px;
         background: #ffffff;
       }
+      .mode-selector-label {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+        color: #475569;
+        margin-bottom: 6px;
+      }
+      .mode-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+      .mode-card {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 10px;
+        border-radius: 10px;
+        border: 1.5px solid #cbd5e1;
+        background: #f8fafc;
+        cursor: pointer;
+        transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+        user-select: none;
+      }
+      .mode-card:hover {
+        border-color: #94a3b8;
+        background: #ffffff;
+      }
+      .mode-card.selected {
+        border-color: #4f46e5;
+        background: #eef2ff;
+        box-shadow: 0 0 0 1px rgba(79, 70, 229, 0.15);
+      }
+      .mode-card input[type="radio"] {
+        position: absolute;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .mode-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      .mode-card-title {
+        font-size: 12px;
+        font-weight: 700;
+        color: #0f172a;
+        line-height: 1.25;
+      }
+      .mode-card.selected .mode-card-title {
+        color: #3730a3;
+      }
+      .mode-badge {
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        padding: 2px 5px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #334155;
+        white-space: nowrap;
+      }
+      .mode-card.selected .mode-badge {
+        background: #4f46e5;
+        color: #ffffff;
+      }
+      .mode-card-desc {
+        font-size: 10.5px;
+        line-height: 1.35;
+        color: #475569;
+      }
       .dropzone {
         border: 2px dashed #cbd5e1;
         border-radius: 12px;
@@ -178,6 +252,42 @@
       />
     </div>
 
+    <div role="radiogroup" aria-labelledby="conversion-mode-label">
+      <span id="conversion-mode-label" class="mode-selector-label">Conversion Engine Mode</span>
+      <div class="mode-grid">
+        <label id="mode-card-deterministic" class="mode-card selected">
+          <input
+            type="radio"
+            name="conversion-mode"
+            value="deterministic"
+            checked
+          />
+          <div class="mode-card-header">
+            <span class="mode-card-title">Pure Precision</span>
+            <span class="mode-badge">No AI</span>
+          </div>
+          <div class="mode-card-desc">
+            100% deterministic sub-pixel math, PSF typography, 4-corner radii &amp; 2D Auto Layout. Offline &amp; fast.
+          </div>
+        </label>
+
+        <label id="mode-card-hybrid" class="mode-card">
+          <input
+            type="radio"
+            name="conversion-mode"
+            value="hybrid"
+          />
+          <div class="mode-card-header">
+            <span class="mode-card-title">Hybrid</span>
+            <span class="mode-badge">100% + AI</span>
+          </div>
+          <div class="mode-card-desc">
+            Same sub-pixel precision core + AI boost for complex edge cases, micro-icons &amp; semantic layer names.
+          </div>
+        </label>
+      </div>
+    </div>
+
     <div id="dropzone" class="dropzone" role="button" tabindex="0">
       <div class="dropzone-title">Drop PNG, JPG, or WebP screenshot</div>
       <div class="dropzone-hint">or click to browse files</div>
@@ -198,6 +308,19 @@
       <button id="mock-ir-btn" type="button">
         Load Mock IR
       </button>
+    </div>
+
+    <div class="actions">
+      <button id="batch-import-btn" type="button">
+        Batch Import (.ir.json / Manifest)
+      </button>
+      <input
+        id="batch-file-input"
+        type="file"
+        accept="application/json,.json,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+        multiple
+        hidden
+      />
     </div>
 
     <div id="progress-section" class="progress-section">

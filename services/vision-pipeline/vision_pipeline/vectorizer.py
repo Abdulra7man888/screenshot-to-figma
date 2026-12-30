@@ -252,15 +252,20 @@ def vectorize_icon(
         if int(np.count_nonzero(mask_hi)) < 4 * scale * scale:
             return None
 
-    # Sample foreground color on unpadded original patch to avoid bicubic ringing
+    # Sample peak-contrast foreground color (top 30% contrast pixels) on unpadded
+    # original patch so 1px strokes never wash out into anti-aliased edge blends.
     rgb_orig = patch[:, :, :3].astype(np.float32)
     dist_orig = np.linalg.norm(rgb_orig - bg, axis=2)
     orig_fg_mask = dist_orig >= 28.0
     if int(np.count_nonzero(orig_fg_mask)) < 4:
         fg_pixels = hi_rgb[mask_hi > 0]
+        fg_d = dist_hi[mask_hi > 0]
     else:
         fg_pixels = rgb_orig[orig_fg_mask]
-    med_rgb = np.median(fg_pixels, axis=0)
+        fg_d = dist_orig[orig_fg_mask]
+    peak_cut = float(np.percentile(fg_d, 70)) if fg_d.size >= 6 else 0.0
+    peak_px = fg_pixels[fg_d >= peak_cut] if fg_d.size >= 6 else fg_pixels
+    med_rgb = np.median(peak_px if peak_px.shape[0] > 0 else fg_pixels, axis=0)
     fg_hex = rgb_to_hex(int(med_rgb[0]), int(med_rgb[1]), int(med_rgb[2]))
 
     # Detect clean 2-color icons (e.g. bell + red notification dot, 2-tone logo)

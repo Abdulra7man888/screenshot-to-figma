@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from app.models.ir import DesignDocument
+
+ConversionMode = Literal["deterministic", "hybrid"]
+VALID_CONVERSION_MODES: frozenset[str] = frozenset({"deterministic", "hybrid"})
 
 
 class JobStatus(str, Enum):
@@ -40,6 +43,7 @@ class JobCreateResponse(BaseModel):
     status: JobStatus
     cached: bool
     image_hash: str
+    mode: ConversionMode = "deterministic"
     result: Optional[DesignDocument] = None
 
 
@@ -50,6 +54,7 @@ class JobStatusResponse(BaseModel):
     stage: str
     cached: bool = False
     image_hash: str
+    mode: ConversionMode = "deterministic"
     result: Optional[DesignDocument] = None
     error: Optional[str] = None
     created_at: datetime = Field(default_factory=utc_now)

@@ -7,8 +7,24 @@ export interface RenderIRPayload {
   referenceImage?: Uint8Array;
 }
 
+export interface BatchRenderItem extends RenderIRPayload {
+  /** Optional display label (e.g. screenshot stem or filename). */
+  name?: string;
+}
+
+export interface RenderBatchPayload {
+  items: BatchRenderItem[];
+  /** Number of items per grid row (default: 3). */
+  columns?: number;
+  /** Horizontal gap between grid cells in px (default: 160). */
+  gapX?: number;
+  /** Vertical gap between grid rows in px (default: 160). */
+  gapY?: number;
+}
+
 export type UIToPluginMessage =
   | { type: "RENDER_IR"; payload: RenderIRPayload }
+  | { type: "RENDER_BATCH"; payload: RenderBatchPayload }
   | { type: "CANCEL" };
 
 export type PluginToUIMessage =

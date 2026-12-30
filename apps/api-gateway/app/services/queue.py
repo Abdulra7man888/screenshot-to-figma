@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 from app.models.ir import DesignDocument
 from app.models.jobs import (
     TERMINAL_STATUSES,
+    ConversionMode,
     JobStatus,
     JobStatusResponse,
     ProgressEvent,
@@ -26,6 +27,7 @@ class JobQueue(ABC):
         content_type: str,
         image_size: int,
         cached_result: Optional[DesignDocument] = None,
+        mode: ConversionMode = "deterministic",
     ) -> JobStatusResponse:
         """Create and persist a job record; enqueue conversion work on cache miss."""
 
@@ -63,6 +65,7 @@ class InMemoryJobQueue(JobQueue):
         content_type: str,
         image_size: int,
         cached_result: Optional[DesignDocument] = None,
+        mode: ConversionMode = "deterministic",
     ) -> JobStatusResponse:
         now = utc_now()
         if cached_result is not None:
@@ -73,6 +76,7 @@ class InMemoryJobQueue(JobQueue):
                 stage="Served from SHA-256 cache",
                 cached=True,
                 image_hash=image_hash,
+                mode=mode,
                 result=cached_result,
                 created_at=now,
                 updated_at=now,
@@ -92,6 +96,7 @@ class InMemoryJobQueue(JobQueue):
                 stage="Queued for vision pipeline",
                 cached=False,
                 image_hash=image_hash,
+                mode=mode,
                 created_at=now,
                 updated_at=now,
             )
@@ -108,6 +113,7 @@ class InMemoryJobQueue(JobQueue):
                     "image_hash": image_hash,
                     "content_type": content_type,
                     "image_size": image_size,
+                    "mode": mode,
                 }
             )
 
@@ -192,6 +198,7 @@ class RedisStreamsJobQueue(JobQueue):
         content_type: str,
         image_size: int,
         cached_result: Optional[DesignDocument] = None,
+        mode: ConversionMode = "deterministic",
     ) -> JobStatusResponse:
         now = utc_now()
         if cached_result is not None:
@@ -202,6 +209,7 @@ class RedisStreamsJobQueue(JobQueue):
                 stage="Served from SHA-256 cache",
                 cached=True,
                 image_hash=image_hash,
+                mode=mode,
                 result=cached_result,
                 created_at=now,
                 updated_at=now,
@@ -221,6 +229,7 @@ class RedisStreamsJobQueue(JobQueue):
                 stage="Queued for vision pipeline",
                 cached=False,
                 image_hash=image_hash,
+                mode=mode,
                 created_at=now,
                 updated_at=now,
             )
@@ -238,6 +247,7 @@ class RedisStreamsJobQueue(JobQueue):
                     "image_hash": image_hash,
                     "content_type": content_type,
                     "image_size": str(image_size),
+                    "mode": mode,
                 },
             )
 

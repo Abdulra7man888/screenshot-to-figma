@@ -14,6 +14,18 @@ def compute_image_sha256(image_bytes: bytes) -> str:
     return hashlib.sha256(image_bytes).hexdigest()
 
 
+def build_cache_key(image_hash: str, mode: str = "deterministic") -> str:
+    """
+    Build a mode-scoped cache key so toggling between `deterministic` (No AI)
+    and `hybrid` (100% + AI) never serves stale cached output from the other
+    mode, while preserving raw `image_hash` keys for the default mode.
+    """
+    norm = str(mode or "deterministic").strip().lower()
+    if norm == "deterministic":
+        return image_hash
+    return f"{norm}:{image_hash}"
+
+
 class IRCache(ABC):
     @abstractmethod
     async def get(self, image_hash: str) -> Optional[DesignDocument]:

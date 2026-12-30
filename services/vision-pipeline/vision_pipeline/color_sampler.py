@@ -416,6 +416,33 @@ def sample_drop_shadow(
     )
 
 
+def _is_antialiasing_blend_stroke(
+    stroke_rgb: np.ndarray,
+    inner_rgb: np.ndarray,
+    ext_rgb: Optional[np.ndarray],
+) -> bool:
+    """
+    Return True when `stroke_rgb` is merely exterior background bleed (1px loose
+    bbox) or a convex linear anti-aliasing blend between `inner_rgb` and `ext_rgb`
+    (e.g. white pill on blue card -> light-blue halo; dark card on light canvas ->
+    mid-gray halo; lime button on white footer -> pale-lime halo).
+    """
+    if ext_rgb is None:
+        return False
+    if float(np.linalg.norm(stroke_rgb - ext_rgb)) <= 9.5:
+        return True
+    vec = inner_rgb - ext_rgb
+    v_norm_sq = float(np.dot(vec, vec))
+    if v_norm_sq < 18.0 * 18.0:
+        return False
+    rel = stroke_rgb - ext_rgb
+    t = float(np.dot(rel, vec)) / v_norm_sq
+    if not (0.03 <= t <= 0.97):
+        return False
+    proj = ext_rgb + t * vec
+    return float(np.linalg.norm(stroke_rgb - proj)) <= 11.0
+
+
 def sample_region_colors(
     image: Image.Image,
     bounds: BoundingBox,
@@ -438,11 +465,28 @@ def sample_region_colors(
     x2 = max(x1 + 1, min(img_w, int(round(bounds.x2))))
     y2 = max(y1 + 1, min(img_h, int(round(bounds.y2))))
 
-    if full_arr is not None:
-        patch = full_arr[y1:y2, x1:x2, :3].astype(np.float32)
-    else:
-        patch = np.asarray(rgb_img.crop((x1, y1, x2, y2)), dtype=np.float32)
+    src_full = (
+        full_arr[:, :, :3].astype(np.float32)
+        if full_arr is not None
+        else np.asarray(rgb_img, dtype=np.float32)
+    )
+    patch = src_full[y1:y2, x1:x2]
     h, w, _ = patch.shape
+
+    ext_parts: list[np.ndarray] = []
+    if y1 >= 2:
+        ext_parts.append(src_full[y1 - 2 : y1, x1:x2].reshape(-1, 3))
+    if y2 + 2 <= img_h:
+        ext_parts.append(src_full[y2 : y2 + 2, x1:x2].reshape(-1, 3))
+    if x1 >= 2:
+        ext_parts.append(src_full[y1:y2, x1 - 2 : x1].reshape(-1, 3))
+    if x2 + 2 <= img_w:
+        ext_parts.append(src_full[y1:y2, x2 : x2 + 2].reshape(-1, 3))
+    ext_rgb: Optional[np.ndarray] = (
+        np.median(np.concatenate(ext_parts, axis=0), axis=0)
+        if any(p.size > 0 for p in ext_parts)
+        else None
+    )
 
     stroke_hex: Optional[str] = None
     if is_circular and h >= 16 and w >= 16:
@@ -464,9 +508,10 @@ def sample_region_colors(
             distinct_rim = rim_dists >= 12.0
             if np.mean(distinct_rim) >= 0.25:
                 stroke_rgb = np.median(rim_pixels[distinct_rim], axis=0)
-                stroke_hex = rgb_to_hex(
-                    int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
-                )
+                if not _is_antialiasing_blend_stroke(stroke_rgb, bg_rgb, ext_rgb):
+                    stroke_hex = rgb_to_hex(
+                        int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
+                    )
     elif h >= 14 and w >= 14:
         inset = 5 if (h >= 28 and w >= 28) else 3
         inner_patch = patch[inset:-inset, inset:-inset, :]
@@ -495,8 +540,6 @@ def sample_region_colors(
             else np.median(_extract_inset_ring(patch, inset=4), axis=0)
         )
         # Inspect the outermost 2px border band (tolerant of ±1px box alignment).
-        # Bright white cards/tooltips often have crisp subtle #E2E8F0 borders (~12 RGB delta)
-        # and dark-mode cards often have subtle #242C3B borders (~14-24 RGB delta).
         border_band = _extract_border_pixels(patch, border_px=2)
         border_dists = np.linalg.norm(border_band - bg_rgb, axis=1)
         bg_lum = _luminance(bg_rgb)
@@ -517,9 +560,10 @@ def sample_region_colors(
             mid_dists = np.linalg.norm(mid_edges - bg_rgb, axis=1)
             if float(np.mean(mid_dists >= border_thresh)) >= 0.22:
                 stroke_rgb = np.median(mid_edges[mid_dists >= border_thresh], axis=0)
-                stroke_hex = rgb_to_hex(
-                    int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
-                )
+                if not _is_antialiasing_blend_stroke(stroke_rgb, bg_rgb, ext_rgb):
+                    stroke_hex = rgb_to_hex(
+                        int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2])
+                    )
     else:
         border_pixels = _extract_border_pixels(patch, border_px=border_px)
         bg_rgb = np.median(border_pixels, axis=0)
@@ -680,10 +724,103 @@ def estimate_font_size_hint(
             width_guard = (ink_w / max(len(stripped) * 0.44, 1.0)) * 1.12
         est = min(est, width_guard)
 
-    # Keep within sensible bounds relative to box height
-    lo = max(9.0, box_height * 0.44)
+    # Keep within sensible bounds relative to box height (supporting sub-1x captions down to 6.5px)
+    lo = max(6.5, box_height * 0.42)
     hi = min(140.0, max(box_height * 1.38, eff_ink_h * 1.45))
     return round(float(max(lo, min(hi, est))), 2)
+
+
+def detect_text_decoration(
+    patch: np.ndarray,
+    bg_rgb: np.ndarray,
+    text: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Detect continuous horizontal STRIKETHROUGH (across glyph midline 0.36..0.68)
+    or UNDERLINE (across glyph baseline/bottom 0.85..1.00) directly from pixel
+    ink coverage, including across inter-word spaces.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < 3 or patch.ndim != 3 or patch.size == 0:
+        return None
+    ph, pw = patch.shape[:2]
+    if ph < 7 or pw < 18:
+        return None
+
+    rgb = patch[:, :, :3].astype(np.float32)
+    bg = bg_rgb.astype(np.float32)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    fg_vals = dist[dist >= 16.0]
+    if fg_vals.size < 10:
+        return None
+    p90 = float(np.percentile(fg_vals, 90))
+    line_mask = dist >= max(15.0, p90 * 0.36)
+
+    col_any = np.any(line_mask, axis=0)
+    xs = np.nonzero(col_any)[0]
+    if xs.size < 14:
+        return None
+    ix1, ix2 = int(xs[0]), int(xs[-1])
+    span_w = ix2 - ix1 + 1
+    if span_w < 16:
+        return None
+
+    row_any = np.nonzero(np.sum(line_mask[:, ix1 : ix2 + 1], axis=1) >= 2)[0]
+    if row_any.size < 5:
+        return None
+    iy1, iy2 = int(row_any[0]), int(row_any[-1])
+    ink_h = iy2 - iy1 + 1
+    if ink_h < 6:
+        return None
+
+    sub = line_mask[iy1 : iy2 + 1, ix1 : ix2 + 1]
+    row_cov = np.mean(sub, axis=1)
+
+    def _max_false_run(row_bool: np.ndarray) -> int:
+        best = cur = 0
+        for val in row_bool.tolist():
+            if not val:
+                cur += 1
+                if cur > best:
+                    best = cur
+            else:
+                cur = 0
+        return best
+
+    # 1. Strikethrough: continuous horizontal line through middle [0.35..0.67] of ink height
+    #    that bridges right across inter-glyph / inter-word vertical blank columns.
+    mid_r1 = max(1, int(math.floor(ink_h * 0.35)))
+    mid_r2 = min(ink_h - 1, int(math.ceil(ink_h * 0.67)) + 1)
+    if mid_r2 > mid_r1:
+        outer_rows = np.concatenate([row_cov[:mid_r1], row_cov[mid_r2:]])
+        med_outer = float(np.median(outer_rows)) if outer_rows.size > 0 else 0.0
+        for r in range(mid_r1, mid_r2):
+            band = (sub[r] | sub[r + 1]) if (ink_h >= 13 and r + 1 < mid_r2) else sub[r]
+            cov = float(np.mean(band))
+            if cov < 0.90 or cov < med_outer + 0.32:
+                continue
+            if _max_false_run(band) > 1:
+                continue
+            up_end = max(1, r - 1)
+            lo_start = min(ink_h - 1, r + (3 if (ink_h >= 13 and r + 1 < mid_r2) else 2))
+            upper_blank = ~np.any(sub[:up_end, :], axis=0)
+            lower_blank = ~np.any(sub[lo_start:, :], axis=0)
+            inter_glyph_gaps = upper_blank & lower_blank
+            if int(np.count_nonzero(inter_glyph_gaps)) >= 2 and float(np.mean(band[inter_glyph_gaps])) >= 0.75:
+                return "STRIKETHROUGH"
+
+    # 2. Underline: continuous horizontal line at bottom [0.85..1.00] bridging inter-glyph gaps
+    bot_r1 = max(2, int(math.floor(ink_h * 0.85)))
+    if bot_r1 < ink_h:
+        body_blank = ~np.any(sub[: max(1, bot_r1 - 1), :], axis=0)
+        gap_above = float(np.min(row_cov[max(1, bot_r1 - 2) : bot_r1]))
+        for r in range(bot_r1, ink_h):
+            band = sub[r]
+            if float(np.mean(band)) >= 0.90 and gap_above <= 0.30 and _max_false_run(band) <= 1:
+                if int(np.count_nonzero(body_blank)) >= 2 and float(np.mean(band[body_blank])) >= 0.75:
+                    return "UNDERLINE"
+
+    return None
 
 
 def estimate_font_weight_hint(
@@ -694,10 +831,11 @@ def estimate_font_weight_hint(
     is_mono: bool = False,
 ) -> int:
     """
-    Estimate a Figma-compatible font weight hint (400, 500, 600, or 700) using
-    medial-axis distance-transform stroke width normalized by true cap-height
-    (descender-invariant so 'Food & Dining' matches 'Travel' and bold monospace
-    numerals like '$148,920.45' are never under-classified as Regular).
+    Scale-invariant font weight estimator (400, 500, 600, or 700) using
+    continuous sub-pixel alpha-coverage mass divided by 4x bicubic contour
+    skeleton length, deconvolved against the 1-pixel sampling grid PSF
+    (sigma_grid = 0.85px) so sub-1x 9px captions and 4x 80px Retina headings
+    share identical physical stroke-to-cap-height ratios.
     """
     if patch.ndim != 3 or patch.size == 0:
         return 700 if text_height >= 32.0 else (600 if text_height >= 24.0 else 400)
@@ -706,19 +844,18 @@ def estimate_font_weight_hint(
     bg = bg_rgb.astype(np.float32)
     dist_2d = np.linalg.norm(rgb - bg, axis=2)
 
-    fg_dists = dist_2d[dist_2d >= 20.0]
+    fg_dists = dist_2d[dist_2d >= 18.0]
     if fg_dists.size < 4:
         return 700 if text_height >= 32.0 else 400
 
-    peak_dist = float(np.percentile(fg_dists, 90))
-    ink_mask = dist_2d >= max(24.0, peak_dist * 0.45)
+    p95 = max(20.0, float(np.percentile(fg_dists, 95)))
+    alpha = np.clip((dist_2d - p95 * 0.18) / max(p95 * 0.82, 1.0), 0.0, 1.0)
+    ink_mask = alpha >= 0.38
     ys, xs = np.nonzero(ink_mask)
     if ys.size < 6:
         return 700 if text_height >= 32.0 else 400
 
-    ink_h = max(6.0, float(int(ys.max()) - int(ys.min()) + 1))
-    # Normalize to equivalent cap-height so descenders ('gjpqy') never make
-    # words like "Food & Dining" or "Spending Analytics" appear 25% thinner.
+    ink_h = max(5.0, float(int(ys.max()) - int(ys.min()) + 1))
     stripped = (text or "").strip()
     if stripped and any(ch in stripped for ch in "gjpqy"):
         cap_h = ink_h * (0.73 / 0.93)
@@ -730,64 +867,54 @@ def estimate_font_weight_hint(
     else:
         cap_h = ink_h
 
-    # Measure true stroke width via 2x-upscaled Euclidean distance transform
-    # medial-axis ridge (local 3x3 maxima = exact full stroke width in orig px).
     try:
         import cv2  # type: ignore[import-not-found]
 
-        tight_u8 = (
-            ink_mask[
-                int(ys.min()) : int(ys.max()) + 1,
-                int(xs.min()) : int(xs.max()) + 1,
-            ].astype(np.uint8)
-            * 255
+        sub_alpha = alpha[
+            int(ys.min()) : int(ys.max()) + 1,
+            int(xs.min()) : int(xs.max()) + 1,
+        ]
+        padded_alpha = cv2.copyMakeBorder(
+            sub_alpha, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0.0
         )
-        # Pad by 2px of background so border-touching glyph strokes still get
-        # accurate distance-to-background values.
-        padded_u8 = cv2.copyMakeBorder(
-            tight_u8, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0
+        scale = 4
+        up_alpha = cv2.resize(
+            padded_alpha,
+            (
+                max(4, padded_alpha.shape[1] * scale),
+                max(4, padded_alpha.shape[0] * scale),
+            ),
+            interpolation=cv2.INTER_CUBIC,
         )
-        up = cv2.resize(
-            padded_u8,
-            (max(2, padded_u8.shape[1] * 2), max(2, padded_u8.shape[0] * 2)),
-            interpolation=cv2.INTER_NEAREST,
-        )
-        cnts, _ = cv2.findContours(up, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-        perim = sum(float(cv2.arcLength(c, True)) for c in cnts)
-        area = float(np.count_nonzero(up))
-        if perim >= 8.0 and area >= 12.0:
-            # In 2x-upscaled mask: stroke_px_orig ≈ (2 * area / perim) / 2 = area / perim.
-            # Far less sensitive to 1px quantization jumps on 12-15px desktop labels
-            # than raw distance-transform maxima.
-            ap_stroke = area / perim
-            ratio = ap_stroke / max(cap_h, 6.0)
+        core_u8 = (up_alpha >= 0.50).astype(np.uint8) * 255
+        cnts, _ = cv2.findContours(core_u8, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        perim = sum(float(cv2.arcLength(c, True)) for c in cnts) / float(scale)
+        alpha_mass = float(np.sum(sub_alpha))
+        if perim >= 4.0 and alpha_mass >= 3.0:
+            skel_len = max(1.0, perim * 0.5)
+            w_measured = alpha_mass / skel_len
+            # Deconvolve 1-pixel raster sampling grid spread (sigma_grid = 0.85px)
+            w_true = math.sqrt(max(0.09, w_measured * w_measured - 0.85 * 0.85))
+            ratio = w_true / max(cap_h, 5.0)
             if is_mono:
-                if ratio >= 0.110:
+                if ratio >= 0.118:
                     return 700
-                if ratio >= 0.094:
+                if ratio >= 0.098:
                     return 600
-                if ratio >= 0.080:
+                if ratio >= 0.082:
                     return 500
                 return 400
-            if cap_h <= 14.0:
-                if ratio >= 0.145:
-                    return 700
-                if ratio >= 0.125:
-                    return 600
-                if ratio >= 0.112:
-                    return 500
-                return 400
-            if ratio >= 0.132:
+            if ratio >= 0.146:
                 return 700
-            if ratio >= 0.116:
+            if ratio >= 0.124:
                 return 600
-            if ratio >= 0.102:
+            if ratio >= 0.108:
                 return 500
             return 400
     except ImportError:
         pass
 
-    tight_crop = ink_mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    tight_crop = alpha[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     density = float(np.mean(tight_crop))
     if density >= 0.36:
         return 700
@@ -935,11 +1062,14 @@ def detect_monospace_font(
 
     digit_count = sum(1 for ch in stripped if ch.isdigit())
     non_space = [ch for ch in stripped if not ch.isspace()]
-    allowed_alpha = {"b", "t", "c", "u", "s", "d", "e", "r", "a", "p", "m", "k"}
+    alpha_count = sum(1 for ch in non_space if ch.isalpha())
+    # Generic numeric readout check (no hardcoded ticker letter allowlists):
+    # digits must dominate (>= 45% of non-space chars) with at most a short
+    # trailing/embedded unit or currency code (<= 4 alphabetic chars).
     is_numeric_readout = (
         digit_count >= 4
         and (digit_count / max(len(non_space), 1)) >= 0.45
-        and not any(ch.isalpha() and ch.lower() not in allowed_alpha for ch in non_space)
+        and alpha_count <= 4
     )
 
     if not (is_numeric_readout or is_code_or_terminal):

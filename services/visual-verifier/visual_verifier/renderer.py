@@ -116,7 +116,7 @@ _FONT_CANDIDATES: dict[tuple[bool, bool], tuple[str, ...]] = {
 
 @lru_cache(maxsize=128)
 def _load_font(is_mono: bool, is_bold: bool, size_px: int) -> ImageFont.ImageFont:
-    sz = max(8, min(128, int(size_px)))
+    sz = max(6, min(128, int(size_px)))
     for path in _FONT_CANDIDATES.get((is_mono, is_bold), ()):
         if os.path.exists(path):
             try:
@@ -472,14 +472,34 @@ def _rasterize_svg_to_rgba(
         elif tag == "path":
             d = elem.attrib.get("d", "")
             subpaths = _parse_svg_path_subpaths(d)
-            for pts_raw, closed in subpaths:
-                pts = [(_tx(px), _ty(py)) for px, py in pts_raw]
-                if len(pts) < 2:
-                    continue
-                if fill_c and len(pts) >= 3:
-                    draw.polygon(pts, fill=fill_c)
+            fill_rule = elem.attrib.get("fill-rule", "").strip().lower()
+            if fill_c and fill_rule == "evenodd" and len(subpaths) >= 2:
+                eo_mask = np.zeros((height, width), dtype=bool)
+                for pts_raw, _closed in subpaths:
+                    pts = [(_tx(px), _ty(py)) for px, py in pts_raw]
+                    if len(pts) < 3:
+                        continue
+                    sp_img = Image.new("L", (width, height), 0)
+                    ImageDraw.Draw(sp_img).polygon(pts, fill=255)
+                    eo_mask ^= np.asarray(sp_img, dtype=np.uint8) > 127
+                if np.any(eo_mask):
+                    path_rgba = np.zeros((height, width, 4), dtype=np.uint8)
+                    path_rgba[eo_mask] = fill_c
+                    layer.alpha_composite(Image.fromarray(path_rgba, mode="RGBA"))
                 if stroke_c:
-                    draw.line(pts + ([pts[0]] if closed else []), fill=stroke_c, width=sw)
+                    for pts_raw, closed in subpaths:
+                        pts = [(_tx(px), _ty(py)) for px, py in pts_raw]
+                        if len(pts) >= 2:
+                            draw.line(pts + ([pts[0]] if closed else []), fill=stroke_c, width=sw)
+            else:
+                for pts_raw, closed in subpaths:
+                    pts = [(_tx(px), _ty(py)) for px, py in pts_raw]
+                    if len(pts) < 2:
+                        continue
+                    if fill_c and len(pts) >= 3:
+                        draw.polygon(pts, fill=fill_c)
+                    if stroke_c:
+                        draw.line(pts + ([pts[0]] if closed else []), fill=stroke_c, width=sw)
 
     return layer
 
@@ -684,6 +704,13 @@ class PillowPreviewRenderer(PreviewRenderer):
                     is_bold = font_weight >= 600
                     font = _load_font(is_mono, is_bold, font_size)
                     draw = ImageDraw.Draw(base)
+                    txt_w = float(draw.textlength(chars, font=font))
+                    h_align = str(node.get("textAlignHorizontal") or "LEFT").upper()
+                    draw_x = float(x1)
+                    if h_align == "CENTER" and w > txt_w:
+                        draw_x = float(x1) + (float(w) - txt_w) * 0.5
+                    elif h_align == "RIGHT" and w > txt_w:
+                        draw_x = float(x1) + (float(w) - txt_w)
                     styled_ranges = node.get("styledRanges") or []
                     if styled_ranges:
                         # Build per-character colors and draw contiguous segments
@@ -695,7 +722,7 @@ class PillowPreviewRenderer(PreviewRenderer):
                                 col = _parse_color_to_rgba(sr.get("color"))
                                 for ci in range(s_i, e_i):
                                     char_cols[ci] = col
-                        cursor_x = float(x1)
+                        cursor_x = draw_x
                         seg_start = 0
                         while seg_start < len(chars):
                             seg_col = char_cols[seg_start]
@@ -708,10 +735,28 @@ class PillowPreviewRenderer(PreviewRenderer):
                             seg_start = seg_end
                     else:
                         draw.text(
-                            (x1, y1),
+                            (draw_x, y1),
                             chars,
                             fill=(text_rgb[0], text_rgb[1], text_rgb[2], 255),
                             font=font,
+                        )
+                    deco = str(node.get("textDecoration") or "NONE").upper()
+                    if deco in ("STRIKETHROUGH", "UNDERLINE") and txt_w >= 2.0:
+                        try:
+                            gb = font.getbbox(chars)
+                            gy0, gy1 = float(gb[1]), float(gb[3])
+                        except Exception:
+                            gy0, gy1 = 0.0, float(font_size)
+                        line_w = max(1, int(round(font_size / 12.0)))
+                        line_y = (
+                            int(round(y1 + (gy0 + gy1) * 0.54))
+                            if deco == "STRIKETHROUGH"
+                            else int(round(y1 + gy1 + 1.0))
+                        )
+                        draw.line(
+                            [(draw_x, line_y), (draw_x + txt_w, line_y)],
+                            fill=(text_rgb[0], text_rgb[1], text_rgb[2], 255),
+                            width=line_w,
                         )
 
         root = ir_doc.get("root")

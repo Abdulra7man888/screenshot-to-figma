@@ -18,13 +18,21 @@ from layout_solver.vlm_grouper import HeuristicSemanticGrouper
 def _is_rtl_arabic_text(text: str) -> bool:
     """
     Return True when at least 40% of alphabetic characters in `text` fall
-    within the Arabic Unicode block (U+0600..U+06FF).
+    within Arabic (U+0600..U+06FF, U+0750..U+077F, U+08A0..U+08FF) or
+    Hebrew (U+0590..U+05FF) Unicode blocks.
     """
     alpha_chars = [ch for ch in text if ch.isalpha()]
     if not alpha_chars:
         return False
-    arabic_count = sum(1 for ch in alpha_chars if "\u0600" <= ch <= "\u06FF")
-    return (arabic_count / float(len(alpha_chars))) >= 0.40
+    rtl_count = sum(
+        1
+        for ch in alpha_chars
+        if ("\u0590" <= ch <= "\u05FF")
+        or ("\u0600" <= ch <= "\u06FF")
+        or ("\u0750" <= ch <= "\u077F")
+        or ("\u08A0" <= ch <= "\u08FF")
+    )
+    return (rtl_count / float(len(alpha_chars))) >= 0.40
 
 
 class CompilationResult(BaseModel):
@@ -384,6 +392,7 @@ class IRCompiler:
         solved_root = solve_layout_tree(ext)
 
         assets: dict[str, dict[str, Any]] = {}
+        min_font_size = round(max(7.0, 10.0 * min(1.0, float(ext.ui_scale))), 2)
 
         def compile_node(node: SolvedNode, is_root: bool = False) -> dict[str, Any]:
             ann = sem.get(node.id)
@@ -391,9 +400,13 @@ class IRCompiler:
                 "Root Canvas"
                 if is_root
                 else (
-                    "Row Group"
-                    if node.synthetic
-                    else (ann.name if ann else node.id)
+                    "Column Group"
+                    if (node.synthetic and "-col-" in node.id)
+                    else (
+                        "Row Group"
+                        if node.synthetic
+                        else (ann.name if ann else node.id)
+                    )
                 )
             )
             name = ann.name if ann else default_name
@@ -408,8 +421,23 @@ class IRCompiler:
                 el = node.element
                 characters = el.text if el and el.text is not None else ""
                 stripped = characters.strip()
+                raw_box = el.bounds if el is not None else node.bounds
                 if el and el.font_size_hint is not None:
-                    font_size = round(max(10.0, min(140.0, float(el.font_size_hint))), 2)
+                    hint_fs = float(el.font_size_hint)
+                    if (
+                        "\n" not in characters
+                        and len(stripped) >= 4
+                        and raw_box.width > 0
+                    ):
+                        is_mono_hint = bool(
+                            el.font_family_hint and "mono" in el.font_family_hint.lower()
+                        )
+                        char_advance = 0.58 if is_mono_hint else 0.50
+                        width_cap = (
+                            raw_box.width / max(len(stripped) * char_advance, 1.0)
+                        ) * 1.08
+                        hint_fs = min(hint_fs, width_cap)
+                    font_size = round(max(min_font_size, min(140.0, hint_fs)), 2)
                 else:
                     has_descenders = any(ch in stripped for ch in "gjpqy")
                     digit_or_upper = sum(
@@ -421,21 +449,21 @@ class IRCompiler:
                         and (digit_or_upper / max(len(stripped), 1)) >= 0.45
                     )
                     height_factor = 0.88 if (len(stripped) == 1 and is_cap_numeric) else (0.84 if is_cap_numeric else 0.72)
-                    height_based = node.bounds.height * height_factor
+                    height_based = raw_box.height * height_factor
                     if (
                         "\n" not in characters
                         and len(stripped) >= 3
-                        and node.bounds.width > 0
+                        and raw_box.width > 0
                     ):
                         is_mono_hint = bool(
                             el and el.font_family_hint and "mono" in el.font_family_hint.lower()
                         )
                         char_advance = 0.58 if is_mono_hint else 0.52
-                        width_cap = node.bounds.width / max(len(stripped) * char_advance, 1.0)
+                        width_cap = raw_box.width / max(len(stripped) * char_advance, 1.0)
                         raw_font_size = min(height_based, width_cap)
                     else:
                         raw_font_size = height_based
-                    font_size = round(max(10.0, min(140.0, raw_font_size)), 2)
+                    font_size = round(max(min_font_size, min(140.0, raw_font_size)), 2)
                 is_single_line = (
                     "\n" not in characters
                     and node.bounds.height <= font_size * 2.2
@@ -474,6 +502,10 @@ class IRCompiler:
                 }
                 if _is_rtl_arabic_text(characters):
                     text_dict["textAlignHorizontal"] = "RIGHT"
+                elif el and el.text_align_hint:
+                    text_dict["textAlignHorizontal"] = el.text_align_hint
+                if el and el.text_decoration_hint in ("STRIKETHROUGH", "UNDERLINE"):
+                    text_dict["textDecoration"] = el.text_decoration_hint
                 if el and el.styled_runs:
                     text_dict["styledRanges"] = [
                         {
@@ -523,8 +555,14 @@ class IRCompiler:
 
             if node.kind == "VECTOR":
                 el = node.element
-                icon_library = (ann.icon_library if ann else None) or "lucide"
-                icon_name = (ann.icon_name if ann else None) or "circle"
+                matched_icon_name = (el.icon_name if el else None) or (
+                    ann.icon_name if ann else None
+                )
+                matched_icon_library = (
+                    (ann.icon_library if ann else None)
+                    if matched_icon_name
+                    else None
+                )
                 if el and el.svg_path and el.colors:
                     color = el.colors.foreground_hex
                 elif el and el.colors:
@@ -538,12 +576,23 @@ class IRCompiler:
                     "bounds": bounds,
                     "visible": True,
                     "opacity": 1.0,
-                    "iconLibrary": icon_library,
-                    "iconName": icon_name,
                     "color": color,
                 }
+                if matched_icon_name:
+                    vector_dict["iconLibrary"] = matched_icon_library or "lucide"
+                    vector_dict["iconName"] = matched_icon_name
                 if el and el.svg_path:
                     vector_dict["svgPath"] = el.svg_path
+                elif not matched_icon_name:
+                    w_val = max(1.0, float(bounds["width"]))
+                    h_val = max(1.0, float(bounds["height"]))
+                    vector_dict["svgPath"] = (
+                        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w_val:g}" '
+                        f'height="{h_val:g}" viewBox="0 0 {w_val:g} {h_val:g}">'
+                        f'<rect x="1" y="1" width="{max(1.0, w_val - 2):g}" '
+                        f'height="{max(1.0, h_val - 2):g}" rx="2" fill="none" '
+                        f'stroke="{color}" stroke-width="1.5"/></svg>'
+                    )
                 return vector_dict
 
             # FRAME
@@ -600,6 +649,14 @@ class IRCompiler:
                     frame_dict["cornerRadius"] = round(
                         float(node.element.corner_radius), 2
                     )
+                    # Clip top-bleed illustration/photo banners to the rounded card corners
+                    if any(
+                        ch.get("type") == "IMAGE"
+                        and abs(float(ch["bounds"]["y"]) - float(bounds["y"])) <= 4.5
+                        and float(ch["bounds"]["width"]) >= float(bounds["width"]) * 0.90
+                        for ch in compiled_children
+                    ):
+                        frame_dict["clipsContent"] = True
                 if node.element.colors and node.element.colors.drop_shadow is not None:
                     ds = node.element.colors.drop_shadow
                     hc = ds.color.lstrip("#")

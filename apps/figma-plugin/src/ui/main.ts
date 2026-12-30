@@ -1,5 +1,9 @@
 import type { DesignDocument } from "@snapfigma/ir-schema";
-import type { PluginToUIMessage, UIToPluginMessage } from "../shared/messages";
+import type {
+  BatchRenderItem,
+  PluginToUIMessage,
+  UIToPluginMessage,
+} from "../shared/messages";
 import {
   cropImageNodesFromScreenshot,
   generatePlaceholderImages,
@@ -11,11 +15,14 @@ import { createMockIRDocument } from "./mockIr";
 const ALLOWED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const POLL_INTERVAL_MS = 500;
 
+export type ConversionMode = "deterministic" | "hybrid";
+
 interface JobCreateResponse {
   job_id: string;
   status: "QUEUED" | "PROCESSING" | "VERIFYING" | "COMPLETED" | "FAILED";
   cached: boolean;
   image_hash: string;
+  mode?: ConversionMode;
   result?: DesignDocument | null;
 }
 
@@ -25,6 +32,7 @@ interface JobStatusResponse {
   progress: number;
   stage: string;
   cached: boolean;
+  mode?: ConversionMode;
   result?: DesignDocument | null;
   error?: string | null;
 }
@@ -35,6 +43,12 @@ const fileInput = document.getElementById("file-input") as HTMLInputElement;
 const fileMeta = document.getElementById("file-meta") as HTMLDivElement;
 const convertBtn = document.getElementById("convert-btn") as HTMLButtonElement;
 const mockIrBtn = document.getElementById("mock-ir-btn") as HTMLButtonElement;
+const batchImportBtn = document.getElementById(
+  "batch-import-btn"
+) as HTMLButtonElement;
+const batchFileInput = document.getElementById(
+  "batch-file-input"
+) as HTMLInputElement;
 const progressSection = document.getElementById(
   "progress-section"
 ) as HTMLDivElement;
@@ -46,10 +60,51 @@ const progressPercent = document.getElementById(
 ) as HTMLSpanElement;
 const progressFill = document.getElementById("progress-fill") as HTMLDivElement;
 const statusBanner = document.getElementById("status-banner") as HTMLDivElement;
+const modeCardDeterministic = document.getElementById(
+  "mode-card-deterministic"
+) as HTMLLabelElement | null;
+const modeCardHybrid = document.getElementById(
+  "mode-card-hybrid"
+) as HTMLLabelElement | null;
+const modeRadios = Array.from(
+  document.querySelectorAll<HTMLInputElement>('input[name="conversion-mode"]')
+);
 
 let uploadedFile: File | null = null;
 let uploadedScreenshot: LoadedImage | null = null;
+let selectedMode: ConversionMode = "deterministic";
 let isBusy = false;
+
+function getModeDisplayLabel(mode: ConversionMode): string {
+  return mode === "hybrid"
+    ? "Hybrid (100% + AI)"
+    : "Pure Precision (No AI)";
+}
+
+function updateModeSelectionUI(): void {
+  const checked = modeRadios.find((r) => r.checked)?.value;
+  selectedMode = checked === "hybrid" ? "hybrid" : "deterministic";
+  if (modeCardDeterministic) {
+    modeCardDeterministic.classList.toggle(
+      "selected",
+      selectedMode === "deterministic"
+    );
+  }
+  if (modeCardHybrid) {
+    modeCardHybrid.classList.toggle("selected", selectedMode === "hybrid");
+  }
+  if (convertBtn) {
+    convertBtn.textContent =
+      selectedMode === "hybrid"
+        ? "Convert (Hybrid 100% + AI)"
+        : "Convert (Pure Precision)";
+  }
+}
+
+for (const radio of modeRadios) {
+  radio.addEventListener("change", updateModeSelectionUI);
+}
+updateModeSelectionUI();
 
 function postToPlugin(message: UIToPluginMessage): void {
   parent.postMessage({ pluginMessage: message }, "*");
@@ -58,6 +113,10 @@ function postToPlugin(message: UIToPluginMessage): void {
 function setBusy(busy: boolean): void {
   isBusy = busy;
   mockIrBtn.disabled = busy;
+  batchImportBtn.disabled = busy;
+  for (const radio of modeRadios) {
+    radio.disabled = busy;
+  }
   convertBtn.disabled = busy || !uploadedFile || !uploadedScreenshot;
 }
 
@@ -222,11 +281,13 @@ convertBtn.addEventListener("click", async () => {
   clearStatus();
   setBusy(true);
   const apiUrl = getNormalizedApiUrl();
+  const modeLabel = getModeDisplayLabel(selectedMode);
 
   try {
-    setProgress(2, `Uploading screenshot to ${apiUrl}...`);
+    setProgress(2, `Uploading screenshot (${modeLabel}) to ${apiUrl}...`);
     const formData = new FormData();
     formData.append("file", uploadedFile, uploadedFile.name);
+    formData.append("mode", selectedMode);
 
     let createResp: Response;
     try {
@@ -249,12 +310,12 @@ convertBtn.addEventListener("click", async () => {
     let irDoc: DesignDocument;
 
     if (created.status === "COMPLETED" && created.result) {
-      setProgress(85, "Served from SHA-256 cache");
+      setProgress(85, `Served from cache (${modeLabel})`);
       irDoc = created.result;
     } else if (created.status === "FAILED") {
       throw new Error("Conversion job failed immediately.");
     } else {
-      setProgress(10, "Queued on API Gateway...");
+      setProgress(10, `Queued (${modeLabel})...`);
       irDoc = await pollJobUntilComplete(apiUrl, created.job_id);
     }
 
@@ -314,6 +375,88 @@ mockIrBtn.addEventListener("click", async () => {
   }
 });
 
+batchImportBtn.addEventListener("click", () => {
+  if (isBusy) return;
+  batchFileInput.value = "";
+  batchFileInput.click();
+});
+
+batchFileInput.addEventListener("change", async () => {
+  const files = Array.from(batchFileInput.files ?? []);
+  if (files.length === 0 || isBusy) return;
+
+  clearStatus();
+  setBusy(true);
+  try {
+    setProgress(5, `Reading ${files.length} batch file(s)...`);
+    const imageMap = new Map<string, File>();
+    const jsonFiles: File[] = [];
+
+    for (const file of files) {
+      if (ALLOWED_MIME_TYPES.has(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name)) {
+        const stem = file.name.replace(/\.[^.]+$/, "").toLowerCase();
+        imageMap.set(stem, file);
+      } else if (file.name.toLowerCase().endsWith(".json")) {
+        jsonFiles.push(file);
+      }
+    }
+
+    const items: BatchRenderItem[] = [];
+    for (const jf of jsonFiles) {
+      const parsed = JSON.parse(await jf.text()) as Record<string, unknown>;
+      // Support either a batch_manifest.json with embedded `documents` or individual `.ir.json` files
+      if (Array.isArray(parsed.documents)) {
+        for (const entry of parsed.documents as Array<Record<string, unknown>>) {
+          const irDoc = (entry.ir ?? entry) as DesignDocument;
+          const label = String(entry.stem ?? entry.name ?? "Screen");
+          const matchedImgFile = imageMap.get(label.toLowerCase());
+          let images: Record<string, Uint8Array> = {};
+          let referenceImage: Uint8Array | undefined;
+          if (matchedImgFile) {
+            const loaded = await loadImageFile(matchedImgFile);
+            images = await cropImageNodesFromScreenshot(irDoc, loaded.image);
+            referenceImage = loaded.bytes;
+          } else {
+            images = await generatePlaceholderImages(irDoc);
+          }
+          items.push({ name: label, ir: irDoc, images, referenceImage });
+        }
+      } else if (parsed.root && parsed.canvas) {
+        const irDoc = parsed as unknown as DesignDocument;
+        const label = jf.name.replace(/\.ir\.json$/i, "").replace(/\.json$/i, "");
+        const matchedImgFile = imageMap.get(label.toLowerCase());
+        let images: Record<string, Uint8Array> = {};
+        let referenceImage: Uint8Array | undefined;
+        if (matchedImgFile) {
+          const loaded = await loadImageFile(matchedImgFile);
+          images = await cropImageNodesFromScreenshot(irDoc, loaded.image);
+          referenceImage = loaded.bytes;
+        } else {
+          images = await generatePlaceholderImages(irDoc);
+        }
+        items.push({ name: label, ir: irDoc, images, referenceImage });
+      }
+    }
+
+    if (items.length === 0) {
+      throw new Error(
+        "No valid .ir.json documents found. Select one or more .ir.json files (optionally alongside their matching screenshots)."
+      );
+    }
+
+    setProgress(15, `Sending ${items.length} screen(s) to Figma...`);
+    postToPlugin({
+      type: "RENDER_BATCH",
+      payload: { items, columns: 3, gapX: 160, gapY: 160 },
+    });
+  } catch (error) {
+    setBusy(false);
+    showError(
+      error instanceof Error ? error.message : "Failed to import batch files."
+    );
+  }
+});
+
 window.onmessage = (event: MessageEvent<{ pluginMessage?: PluginToUIMessage }>) => {
   const msg = event.data?.pluginMessage;
   if (!msg) return;
@@ -324,7 +467,7 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: PluginToUIMessage }>) 
     setBusy(false);
     setProgress(100, "Complete");
     showSuccess(
-      `Rendered ${msg.nodeCount} nodes in ${msg.durationMs}ms.`
+      `Rendered ${msg.nodeCount} editable nodes in ${msg.durationMs}ms [${getModeDisplayLabel(selectedMode)}].`
     );
   } else if (msg.type === "ERROR") {
     setBusy(false);

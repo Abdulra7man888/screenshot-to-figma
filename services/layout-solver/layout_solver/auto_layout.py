@@ -595,8 +595,17 @@ def _group_mixed_rows(
 
             # Avoid merging tiny sidebar items (15px text/icons) with huge
             # multi-hundred-pixel cards (e.g. 334px chart card or 262px table)
-            # into a single horizontal band.
-            if max_h > 64.0 and min_h > 0 and (max_h / min_h) > 3.5:
+            # into a single horizontal band, UNLESS they share a bottom baseline
+            # and narrow bar width (vertical bar-chart series like Tue 67px + Wed 18px).
+            shares_bar_baseline = (
+                abs(node.bounds.y2 - band_y2) <= 4.5
+                and node.bounds.width <= 80.0
+                and all(
+                    abs(node.bounds.width - item.bounds.width) <= 6.0
+                    for item in band
+                )
+            )
+            if not shares_bar_baseline and max_h > 64.0 and min_h > 0 and (max_h / min_h) > 3.5:
                 continue
 
             same_vertical_band = (
@@ -716,34 +725,327 @@ def _element_to_ir_kind(el: DetectedElement) -> str:
     return "FRAME"
 
 
+def _cluster_asymmetric_horizontal_gaps(
+    row_id: str,
+    nodes: list[SolvedNode],
+) -> list[SolvedNode]:
+    """
+    When a horizontal row of >= 3 items has one large flex spacer gap separating
+    tightly spaced left/right item clusters (e.g. [Icon <--12px--> Title/Sub]
+    <------46px spacer------> [Right Pill], or [Avatar1, Avatar2, Avatar3, +]
+    <------35px spacer------> [Invite player]), wrap the tight side cluster(s)
+    into synthetic HORIZONTAL sub-groups so outer SPACE_BETWEEN produces 0.0px
+    horizontal drift instead of averaging tight and wide gaps together.
+    """
+    if len(nodes) < 3:
+        return nodes
+    ordered = sorted(nodes, key=lambda n: (n.bounds.x, n.bounds.y))
+    boxes = [n.bounds for n in ordered]
+    if not _is_horizontal_row(boxes):
+        return nodes
+    gaps = [max(0.0, boxes[i + 1].x - boxes[i].x2) for i in range(len(boxes) - 1)]
+    max_g = max(gaps)
+    min_g = min(gaps)
+    if max_g < max(18.0, min_g * 2.2 + 10.0):
+        return nodes
+    # Ensure there is a single clear flex spacer gap (other gaps are tight)
+    split_i = int(max(range(len(gaps)), key=lambda idx: gaps[idx]))
+    other_gaps = [g for idx, g in enumerate(gaps) if idx != split_i]
+    if not other_gaps or max(other_gaps) > max_g * 0.58:
+        return nodes
+
+    def _wrap_side(side_nodes: list[SolvedNode], suffix: str) -> SolvedNode:
+        if len(side_nodes) == 1:
+            return side_nodes[0]
+        sb = [n.bounds for n in side_nodes]
+        gx1 = min(b.x for b in sb)
+        gy1 = min(b.y for b in sb)
+        gx2 = max(b.x2 for b in sb)
+        gy2 = max(b.y2 for b in sb)
+        g_bounds = BoundingBox(
+            x=gx1,
+            y=gy1,
+            width=max(1.0, gx2 - gx1),
+            height=max(1.0, gy2 - gy1),
+        )
+        sg = [max(0.0, sb[i + 1].x - sb[i].x2) for i in range(len(sb) - 1)]
+        c_align = _infer_counter_alignment(
+            gy1, gy2, [b.y for b in sb], [b.y2 for b in sb]
+        )
+        g_layout = AutoLayoutProps(
+            layout_mode="HORIZONTAL",
+            primary_axis_align_items="MIN",
+            counter_axis_align_items=c_align,
+            item_spacing=round(float(median(sg)), 2) if sg else 0.0,
+            padding=_compute_padding(g_bounds, sb),
+        )
+        return SolvedNode(
+            id=f"{row_id}-{suffix}",
+            kind="FRAME",
+            bounds=g_bounds,
+            auto_layout=g_layout,
+            children=side_nodes,
+            synthetic=True,
+        )
+
+    left_node = _wrap_side(ordered[: split_i + 1], "lgrp")
+    right_node = _wrap_side(ordered[split_i + 1 :], "rgrp")
+    return [left_node, right_node]
+
+
+def _group_columns_in_macro_row(
+    row_id: str,
+    items: list[SolvedNode],
+) -> list[SolvedNode]:
+    """
+    Bi-directional XY-Cut sub-column grouping inside a single macro-row band:
+    When a row band contains >= 3 items that are NOT a simple 1D horizontal row
+    (because one or more columns stack 2+ items vertically, e.g.:
+      - List row: [Badge Icon] | [Title + Subtitle] | [Price + Duration]
+      - Sticky CTA bar: [Date + Total Price] | [Book Button]
+      - Bottom Tab Bar: [Icon+Book] | [Icon+Matches] | [Icon+Chat] | [Icon+Profile]
+      - Toggle row: [Title + Description] | [Toggle Switch]
+    ), partition items into disjoint left-to-right X-column clusters and wrap
+    each multi-item vertical stack into a synthetic VERTICAL Auto Layout frame.
+    """
+    from typing import Optional
+
+    if len(items) < 3:
+        return items
+    boxes = [n.bounds for n in items]
+    if has_significant_overlap(boxes) or _is_horizontal_row(boxes) or _is_vertical_column(boxes):
+        return items
+
+    by_x = sorted(items, key=lambda n: (n.bounds.x, n.bounds.y))
+    col_clusters: list[list[SolvedNode]] = []
+    col_spans: list[tuple[float, float]] = []
+
+    for node in by_x:
+        nx1, nx2 = node.bounds.x, node.bounds.x2
+        placed = False
+        for c_idx, (cx1, cx2) in enumerate(col_spans):
+            x_ov = min(nx2, cx2) - max(nx1, cx1)
+            min_w = max(1.0, min(nx2 - nx1, cx2 - cx1))
+            center_aligned = abs(0.5 * (nx1 + nx2) - 0.5 * (cx1 + cx2)) <= max(6.0, min_w * 0.45)
+            if x_ov > -1.5 and (x_ov >= min_w * 0.25 or center_aligned):
+                col_clusters[c_idx].append(node)
+                col_spans[c_idx] = (min(cx1, nx1), max(cx2, nx2))
+                placed = True
+                break
+        if not placed:
+            col_clusters.append([node])
+            col_spans.append((nx1, nx2))
+
+    if len(col_clusters) < 2 or not any(len(c) >= 2 for c in col_clusters):
+        return items
+
+    ordered_cols = sorted(
+        zip(col_spans, col_clusters), key=lambda pair: pair[0][0]
+    )
+    for idx in range(len(ordered_cols) - 1):
+        if ordered_cols[idx + 1][0][0] < ordered_cols[idx][0][1] - 3.0:
+            return items
+
+    out_nodes: list[SolvedNode] = []
+    for c_idx, ((cx1, cx2), col_items) in enumerate(ordered_cols):
+        if len(col_items) == 1:
+            out_nodes.append(col_items[0])
+            continue
+        col_sorted = sorted(col_items, key=lambda n: (n.bounds.y, n.bounds.x))
+        col_boxes = [n.bounds for n in col_sorted]
+        if not _is_vertical_column(col_boxes, gap_tolerance=4.0):
+            return items
+        cy1 = min(b.y for b in col_boxes)
+        cy2 = max(b.y2 for b in col_boxes)
+        col_bounds = BoundingBox(
+            x=cx1,
+            y=cy1,
+            width=max(1.0, cx2 - cx1),
+            height=max(1.0, cy2 - cy1),
+        )
+        col_layout = infer_auto_layout(col_bounds, col_boxes)
+        if col_layout.layout_mode == "NONE":
+            gaps = [
+                max(0.0, col_boxes[i + 1].y - col_boxes[i].y2)
+                for i in range(len(col_boxes) - 1)
+            ]
+            c_align = _infer_counter_alignment(
+                cx1, cx2, [b.x for b in col_boxes], [b.x2 for b in col_boxes]
+            )
+            col_layout = AutoLayoutProps(
+                layout_mode="VERTICAL",
+                primary_axis_align_items="MIN",
+                counter_axis_align_items=c_align,
+                item_spacing=round(float(median(gaps)), 2) if gaps else 0.0,
+                padding=_compute_padding(col_bounds, col_boxes),
+            )
+        if col_layout.counter_axis_align_items == "MAX" and c_idx == len(ordered_cols) - 1:
+            for item in col_sorted:
+                if item.kind == "TEXT" and item.element is not None:
+                    item.element = item.element.model_copy(
+                        update={"text_align_hint": "RIGHT"}
+                    )
+        out_nodes.append(
+            SolvedNode(
+                id=f"{row_id}-col-{c_idx}",
+                kind="FRAME",
+                bounds=col_bounds,
+                auto_layout=col_layout,
+                children=col_sorted,
+                synthetic=True,
+            )
+        )
+
+    return _cluster_asymmetric_horizontal_gaps(row_id, out_nodes)
+
+
+def _partition_macro_y_cuts(
+    parent_id: str,
+    children: list[SolvedNode],
+) -> list[SolvedNode] | None:
+    """
+    Partition `children` along strict horizontal Y-cuts (gaps or horizontal
+    divider lines where max_y2_above <= min_y1_below + 2px), then apply X-Cut
+    sub-column grouping inside each multi-item macro-row band.
+    """
+    if len(children) < 3:
+        return None
+    boxes = [c.bounds for c in children]
+    if has_significant_overlap(boxes):
+        return None
+
+    ordered = sorted(children, key=lambda n: (n.bounds.y, n.bounds.x))
+    macro_bands: list[list[SolvedNode]] = []
+    cur_band: list[SolvedNode] = [ordered[0]]
+    cur_max_y2 = ordered[0].bounds.y2
+
+    for node in ordered[1:]:
+        is_div = _is_horizontal_divider(node) or _is_vertical_divider(node)
+        prev_is_div = len(cur_band) == 1 and (
+            _is_horizontal_divider(cur_band[0]) or _is_vertical_divider(cur_band[0])
+        )
+        if is_div or prev_is_div or node.bounds.y >= cur_max_y2 - 2.0:
+            macro_bands.append(cur_band)
+            cur_band = [node]
+            cur_max_y2 = node.bounds.y2
+        else:
+            cur_band.append(node)
+            cur_max_y2 = max(cur_max_y2, node.bounds.y2)
+    macro_bands.append(cur_band)
+
+    if len(macro_bands) == 1:
+        cols = _group_columns_in_macro_row(parent_id, macro_bands[0])
+        return cols if len(cols) < len(children) else None
+
+    changed = False
+    result: list[SolvedNode] = []
+    for b_idx, band in enumerate(macro_bands):
+        if len(band) == 1:
+            result.append(band[0])
+            continue
+        sub_items = _group_columns_in_macro_row(f"{parent_id}-band-{b_idx}", band)
+        if len(sub_items) < len(band):
+            changed = True
+        sub_boxes = [n.bounds for n in sub_items]
+        if len(sub_items) == 1:
+            result.append(sub_items[0])
+            changed = True
+        elif _is_horizontal_row(sub_boxes):
+            clustered_row = _cluster_asymmetric_horizontal_gaps(
+                f"{parent_id}-mrow-{b_idx}", sub_items
+            )
+            c_boxes = [n.bounds for n in clustered_row]
+            min_x = min(b.x for b in c_boxes)
+            min_y = min(b.y for b in c_boxes)
+            max_x2 = max(b.x2 for b in c_boxes)
+            max_y2 = max(b.y2 for b in c_boxes)
+            w_bounds = BoundingBox(
+                x=min_x,
+                y=min_y,
+                width=max(1.0, max_x2 - min_x),
+                height=max(1.0, max_y2 - min_y),
+            )
+            result.append(
+                SolvedNode(
+                    id=f"{parent_id}-mrow-{b_idx}",
+                    kind="FRAME",
+                    bounds=w_bounds,
+                    auto_layout=_horizontal_band_layout(w_bounds, c_boxes),
+                    children=sorted(clustered_row, key=lambda n: (n.bounds.x, n.bounds.y)),
+                    synthetic=True,
+                )
+            )
+            changed = True
+        else:
+            return None
+
+    return result if changed else None
+
+
 def _snap_sibling_card_dimensions(children: list[SolvedNode]) -> None:
     """
-    When 2+ sibling FRAME cards in a horizontal or vertical grid have nearly
-    identical dimensions (within ±3px due to Canny contour jitter, e.g. four KPI
-    cards at 141/139/141/140px), snap their width/height to the exact median so
-    matching cards have uniform, pixel-crisp sizes in Figma.
+    When 2+ sibling FRAME cards/pills in a horizontal or vertical grid have nearly
+    identical dimensions, snap their width, height, and corner_radius to uniform
+    values so matching date cards, time-slot pills, and KPI cards render crisply.
     """
     cards = [
         c
         for c in children
         if c.kind == "FRAME"
         and not c.synthetic
-        and c.bounds.width >= 60.0
-        and c.bounds.height >= 40.0
+        and c.bounds.width >= 28.0
+        and c.bounds.height >= 24.0
     ]
     if len(cards) < 2:
         return
 
     widths = [c.bounds.width for c in cards]
     heights = [c.bounds.height for c in cards]
-    if (max(heights) - min(heights)) <= 4.0:
+    same_h = (max(heights) - min(heights)) <= 4.0
+    same_w = (max(widths) - min(widths)) <= 5.0
+    if same_h and min(widths) >= 60.0:
         snapped_h = round(float(median(heights)), 2)
         for c in cards:
             c.bounds = c.bounds.model_copy(update={"height": snapped_h})
-    if (max(widths) - min(widths)) <= 4.0:
+    if same_w and min(widths) >= 60.0:
         snapped_w = round(float(median(widths)), 2)
         for c in cards:
             c.bounds = c.bounds.model_copy(update={"width": snapped_w})
+
+    if same_h and same_w:
+        pos_radii = sorted(
+            float(c.element.corner_radius)
+            for c in cards
+            if c.element is not None
+            and c.element.corner_radius is not None
+            and c.element.corner_radius > 0
+        )
+        if len(pos_radii) >= max(2, (len(cards) + 1) // 2):
+            rep_r = round(pos_radii[min(len(pos_radii) - 1, (len(pos_radii) * 2) // 3)], 1)
+            for c in cards:
+                if c.element is not None:
+                    c.element = c.element.model_copy(update={"corner_radius": rep_r})
+
+
+def _typographic_text_bounds(el: DetectedElement) -> BoundingBox:
+    """
+    When `el.font_size_hint` was optically measured from real screenshot ink,
+    expand tight single-line OCR ink bounds vertically to Figma's native
+    `lineHeight: AUTO` typographic line-box (~1.19 * fontSize) centered on the
+    glyph vertical center, eliminating cumulative vertical Auto Layout drift.
+    """
+    b = el.bounds
+    if el.font_size_hint is None or not el.text or "\n" in el.text:
+        return b
+    fs = float(el.font_size_hint)
+    if b.height > fs * 1.9:
+        return b
+    target_lh = round(max(b.height, fs * 1.19), 2)
+    delta = target_lh - b.height
+    if delta <= 0.4:
+        return b
+    new_y = round(max(0.0, b.y - delta * 0.46), 2)
+    return BoundingBox(x=b.x, y=new_y, width=b.width, height=target_lh)
 
 
 def solve_layout_tree(extraction: Any) -> SolvedNode:
@@ -759,15 +1061,55 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
         ir_kind = _element_to_ir_kind(el)
 
         if ir_kind != "FRAME":
+            eff_bounds = _typographic_text_bounds(el) if ir_kind == "TEXT" else el.bounds
             return SolvedNode(
                 id=el.id,
                 kind=ir_kind,  # type: ignore[arg-type]
-                bounds=el.bounds,
+                bounds=eff_bounds,
                 element=el,
             )
 
         child_nodes = [build_node(cid) for cid in el.children_ids if cid in by_id]
-        child_nodes = _group_mixed_rows(el.id, child_nodes)
+        flattened_children: list[SolvedNode] = []
+        for cn in child_nodes:
+            if (
+                cn.kind == "FRAME"
+                and not cn.synthetic
+                and cn.children
+                and el.bounds.width >= ext.image_width * 0.85
+                and el.bounds.height >= ext.image_height * 0.85
+                and abs(cn.bounds.x - el.bounds.x) <= 3.0
+                and abs(cn.bounds.y - el.bounds.y) <= 3.0
+                and abs(cn.bounds.width - el.bounds.width) <= 4.0
+                and cn.bounds.height >= el.bounds.height * 0.78
+                and (cn.element is None or not cn.element.stroke_hex)
+            ):
+                flattened_children.extend(cn.children)
+            else:
+                flattened_children.append(cn)
+        child_nodes = flattened_children
+
+        for cn in child_nodes:
+            if (
+                cn.kind == "IMAGE"
+                and abs(cn.bounds.x - el.bounds.x) <= 4.5
+                and abs(cn.bounds.x2 - el.bounds.x2) <= 4.5
+                and abs(cn.bounds.y - el.bounds.y) <= 4.5
+            ):
+                cn.bounds = BoundingBox(
+                    x=el.bounds.x,
+                    y=el.bounds.y,
+                    width=el.bounds.width,
+                    height=cn.bounds.height,
+                )
+
+        xy_grouped = _partition_macro_y_cuts(el.id, child_nodes)
+        if xy_grouped is not None:
+            child_nodes = xy_grouped
+        else:
+            child_nodes = _group_mixed_rows(el.id, child_nodes)
+        if len(child_nodes) >= 3 and _is_horizontal_row([c.bounds for c in child_nodes]):
+            child_nodes = _cluster_asymmetric_horizontal_gaps(el.id, child_nodes)
         _snap_sibling_card_dimensions(child_nodes)
         layout = infer_auto_layout(el.bounds, [c.bounds for c in child_nodes])
 
@@ -797,7 +1139,11 @@ def solve_layout_tree(extraction: Any) -> SolvedNode:
         width=float(ext.image_width),
         height=float(ext.image_height),
     )
-    root_children = _group_mixed_rows("root", root_children)
+    xy_root = _partition_macro_y_cuts("root", root_children)
+    if xy_root is not None:
+        root_children = xy_root
+    else:
+        root_children = _group_mixed_rows("root", root_children)
     root_layout = infer_auto_layout(
         root_bounds, [c.bounds for c in root_children]
     )

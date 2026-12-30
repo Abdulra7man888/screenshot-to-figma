@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np
 
 from vision_pipeline.color_sampler import rgb_to_hex
+from vision_pipeline.runtime import resolve_device
 
 # Curated crisp 24x24 Lucide-style stroke SVG path primitives.
 # Each entry maps canonical Lucide icon name -> list of SVG primitives
@@ -116,6 +120,17 @@ _ICON_SVG_BODIES: dict[str, str] = {
     "signal": (
         '<path d="M2 20h.01"/><path d="M7 20v-4"/>'
         '<path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 20V4"/>'
+    ),
+    "message-square": (
+        '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'
+    ),
+    "list-filter": (
+        '<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>'
+    ),
+    "battery-full": (
+        '<rect x="2" y="7" width="16" height="10" rx="2" ry="2"/>'
+        '<line x1="22" y1="11" x2="22" y2="13"/>'
+        '<rect x="4" y="9" width="12" height="6" rx="1" fill="currentColor" stroke="none"/>'
     ),
 }
 
@@ -259,6 +274,16 @@ def _rasterize_template(name: str) -> tuple[np.ndarray, float]:
         line(9, 20, 9, 14)
         line(14, 20, 14, 10)
         line(19, 20, 19, 5)
+    elif name == "message-square":
+        poly([(3, 5), (21, 5), (21, 17), (7, 17), (3, 21)], closed=True)
+    elif name == "list-filter":
+        line(3, 6, 21, 6)
+        line(7, 12, 17, 12)
+        line(10, 18, 14, 18)
+    elif name == "battery-full":
+        rect(2, 7, 16, 10)
+        cv2.rectangle(canvas, _pt(4, 9), _pt(16, 15), 255, -1)
+        line(21, 10, 21, 14)
 
     return _normalize_mask(canvas > 64)
 
@@ -333,7 +358,7 @@ def _get_templates() -> list[_IconTemplate]:
 
 
 def render_lucide_svg(icon_name: str, color_hex: str, width: int, height: int) -> str:
-    body = _ICON_SVG_BODIES[icon_name]
+    body = _ICON_SVG_BODIES[icon_name].replace("currentColor", color_hex)
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 24 24" fill="none" stroke="{color_hex}" stroke-width="2" '
@@ -350,25 +375,224 @@ def _fg_secondary_color_std(pixels: np.ndarray) -> float:
     return float(np.sqrt(max(0.0, float(eigvals[1]))))
 
 
+SIGLIP_MIN_COSINE_SIMILARITY = 0.82
+
+
+def _l2_normalize(vec: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-8:
+        return arr
+    return arr / norm
+
+
+def _preprocess_siglip_patch(patch: np.ndarray, size: int = 224) -> np.ndarray:
+    """Resize RGB patch to (1, 3, size, size) normalized to [-1, 1] for SigLIP ONNX."""
+    rgb = patch[:, :, :3].astype(np.uint8)
+    resized = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_BICUBIC)
+    arr = (resized.astype(np.float32) / 127.5) - 1.0
+    chw = np.transpose(arr, (2, 0, 1))
+    return np.expand_dims(chw, axis=0)
+
+
+def build_icon_index(
+    output_path: Path,
+    embed_fn: Callable[[np.ndarray], np.ndarray],
+    icon_names: Optional[list[str]] = None,
+) -> Path:
+    """
+    Precompute L2-normalized SigLIP embeddings for the local Lucide/Tabler icon
+    library and persist them to `output_path` (`icon_index.npz`).
+    """
+    names = list(icon_names) if icon_names is not None else sorted(_ICON_SVG_BODIES.keys())
+    vectors: list[np.ndarray] = []
+    valid_names: list[str] = []
+    for name in names:
+        if name not in _ICON_SVG_BODIES:
+            continue
+        mask, _ = _rasterize_template(name)
+        # Render dark strokes on white canvas (3-channel RGB) for SigLIP embedding
+        canvas = np.full((_TMPL_SIZE, _TMPL_SIZE, 3), 255, dtype=np.uint8)
+        canvas[mask > 0] = (15, 23, 42)
+        emb = _l2_normalize(embed_fn(canvas))
+        vectors.append(emb.reshape(-1))
+        valid_names.append(name)
+
+    if not vectors:
+        raise ValueError("No valid icons provided to build_icon_index.")
+
+    mat = np.stack(vectors, axis=0).astype(np.float32)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        str(output_path),
+        names=np.array(valid_names, dtype=object),
+        embeddings=mat,
+    )
+    return output_path
+
+
+class SigLIPIconMatcher:
+    """
+    Semantic icon matcher using `SigLIP-Base` ONNX embeddings + precomputed
+    normalized Lucide/Tabler icon index (`icon_index.npz`).
+
+    Matches via cosine similarity:
+      - `score >= 0.82`: emits the matched clean Lucide/Tabler SVG vector.
+      - `score < 0.82`: returns `None` (never falls back to `search`/`menu`/`circle`;
+        caller emits a clean Bezier-traced SVG via `vectorizer.py`).
+    """
+
+    def __init__(
+        self,
+        *,
+        index_path: Optional[Path] = None,
+        onnx_model_path: Optional[Path] = None,
+        min_score: float = SIGLIP_MIN_COSINE_SIMILARITY,
+        embed_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        names: Optional[list[str]] = None,
+        embeddings: Optional[np.ndarray] = None,
+    ) -> None:
+        env_idx = os.environ.get("SNAPFIGMA_ICON_INDEX_PATH", "").strip()
+        env_onnx = os.environ.get("SNAPFIGMA_SIGLIP_ONNX_PATH", "").strip()
+        self.index_path = index_path or (Path(env_idx) if env_idx else None)
+        self.onnx_model_path = onnx_model_path or (Path(env_onnx) if env_onnx else None)
+        self.min_score = min_score
+        self._embed_fn = embed_fn
+        self._session: Optional[Any] = None
+        self._names: Optional[list[str]] = list(names) if names is not None else None
+        self._embeddings: Optional[np.ndarray] = None
+        if embeddings is not None:
+            mat = np.asarray(embeddings, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            self._embeddings = mat / np.maximum(norms, 1e-8)
+
+    def _load_index(self) -> tuple[list[str], np.ndarray] | None:
+        if self._names is not None and self._embeddings is not None:
+            return self._names, self._embeddings
+        if self.index_path is None or not self.index_path.exists():
+            return None
+        data = np.load(str(self.index_path), allow_pickle=True)
+        names = [str(n) for n in data["names"].tolist()]
+        mat = np.asarray(data["embeddings"], dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        self._names = names
+        self._embeddings = mat / np.maximum(norms, 1e-8)
+        return self._names, self._embeddings
+
+    def _embed(self, patch: np.ndarray) -> Optional[np.ndarray]:
+        if self._embed_fn is not None:
+            return _l2_normalize(self._embed_fn(patch).reshape(-1))
+        if self.onnx_model_path is None or not self.onnx_model_path.exists():
+            return None
+        if self._session is None:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+
+            providers = resolve_device().onnx_providers_list()
+            self._session = ort.InferenceSession(
+                str(self.onnx_model_path), providers=providers
+            )
+        inp = _preprocess_siglip_patch(patch)
+        input_name = self._session.get_inputs()[0].name
+        out = self._session.run(None, {input_name: inp})[0]
+        return _l2_normalize(np.asarray(out, dtype=np.float32).reshape(-1))
+
+    @property
+    def is_ready(self) -> bool:
+        has_index = (self._names is not None and self._embeddings is not None) or (
+            self.index_path is not None and self.index_path.exists()
+        )
+        has_encoder = self._embed_fn is not None or (
+            self.onnx_model_path is not None and self.onnx_model_path.exists()
+        )
+        return has_index and has_encoder
+
+    def match(
+        self,
+        patch: np.ndarray,
+        bg_rgb: tuple[int, int, int],
+        min_score: Optional[float] = None,
+    ) -> Optional[IconMatchResult]:
+        if patch.ndim != 3 or patch.shape[2] < 3:
+            return None
+        h, w = patch.shape[:2]
+        if h < 8 or w < 8:
+            return None
+
+        loaded = self._load_index()
+        if loaded is None:
+            return None
+        names, mat = loaded
+        query = self._embed(patch)
+        if query is None or mat.shape[1] != query.shape[0]:
+            return None
+
+        sims = mat @ query
+        best_idx = int(np.argmax(sims))
+        best_score = float(sims[best_idx])
+        threshold = self.min_score if min_score is None else min_score
+        if best_score < threshold:
+            return None
+
+        best_name = names[best_idx]
+        if best_name not in _ICON_SVG_BODIES:
+            return None
+
+        # Sample foreground ink color from pixels contrasting against `bg_rgb`
+        rgb = patch[:, :, :3].astype(np.float32)
+        bg = np.array(bg_rgb, dtype=np.float32)
+        dist = np.linalg.norm(rgb - bg, axis=2)
+        fg_pixels = rgb[dist >= 24.0]
+        if fg_pixels.size == 0:
+            fg_hex = "#0F172A" if float(np.mean(bg)) > 128.0 else "#FFFFFF"
+        else:
+            med_rgb = np.median(fg_pixels, axis=0)
+            fg_hex = rgb_to_hex(int(med_rgb[0]), int(med_rgb[1]), int(med_rgb[2]))
+
+        return IconMatchResult(
+            icon_name=best_name,
+            svg_markup=render_lucide_svg(best_name, fg_hex, w, h),
+            foreground_hex=fg_hex,
+            score=round(best_score, 4),
+        )
+
+
+_DEFAULT_SIGLIP_MATCHER: Optional[SigLIPIconMatcher] = None
+
+
+def get_default_siglip_matcher() -> SigLIPIconMatcher:
+    global _DEFAULT_SIGLIP_MATCHER
+    if _DEFAULT_SIGLIP_MATCHER is None:
+        _DEFAULT_SIGLIP_MATCHER = SigLIPIconMatcher()
+    return _DEFAULT_SIGLIP_MATCHER
+
+
 def match_lucide_icon(
     patch: np.ndarray,
     bg_rgb: tuple[int, int, int],
-    min_score: float = 0.78,
+    min_score: float = SIGLIP_MIN_COSINE_SIMILARITY,
+    siglip_matcher: Optional[SigLIPIconMatcher] = None,
 ) -> Optional[IconMatchResult]:
     """
     Match a cropped monochrome UI icon RGB patch against the local 24x24
-    Lucide SVG template library using a strict pixel-IoU gate + bidirectional
-    1px hit-rate + symmetric Chamfer distance + aspect ratio agreement.
+    Lucide/Tabler SVG library.
 
-    Only returns a match when the icon closely matches the template pixels
-    (zero false swaps on brand logos or custom nav icons like Apple, apex,
-    Starbucks, Markets, Profile, Contactless, or Home outlines).
+    1. When `SigLIPIconMatcher` is configured (`SNAPFIGMA_ICON_INDEX_PATH` +
+       `SNAPFIGMA_SIGLIP_ONNX_PATH` or injected `siglip_matcher`), matches via
+       L2-normalized SigLIP cosine similarity (`score >= 0.82`).
+    2. Otherwise falls back to the strict pixel-IoU + bidirectional 1px hit-rate
+       + symmetric Chamfer matcher.
+    3. Below threshold, ALWAYS returns `None` (never falls back to
+       `search`/`menu`/`circle`) so `vectorizer.py` emits a clean Bezier SVG.
     """
     if patch.ndim != 3 or patch.shape[2] < 3:
         return None
     h, w = patch.shape[:2]
     if h < 8 or w < 8:
         return None
+
+    matcher = siglip_matcher if siglip_matcher is not None else get_default_siglip_matcher()
+    if matcher.is_ready:
+        return matcher.match(patch, bg_rgb, min_score=min_score)
 
     rgb = patch[:, :, :3].astype(np.float32)
     bg = np.array(bg_rgb, dtype=np.float32)

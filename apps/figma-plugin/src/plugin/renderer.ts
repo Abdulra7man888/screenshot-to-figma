@@ -12,7 +12,11 @@ import {
   type TextNode as IRTextNode,
   type VectorNode as IRVectorNode,
 } from "@snapfigma/ir-schema";
-import type { PluginToUIMessage, RenderIRPayload } from "../shared/messages";
+import type {
+  PluginToUIMessage,
+  RenderBatchPayload,
+  RenderIRPayload,
+} from "../shared/messages";
 import { DEFAULT_CHUNK_SIZE, processInChunks } from "./chunker";
 import { colorToHex, parseColorToFigma } from "./color";
 import {
@@ -535,12 +539,17 @@ function createVectorNode(node: IRVectorNode): FrameNode {
 
 function placeReferenceLayer(
   referenceImage: Uint8Array,
-  doc: DesignDocument
+  doc: DesignDocument,
+  offsetX = 0,
+  offsetY = 0,
+  label?: string
 ): RectangleNode {
   const refRect = figma.createRectangle();
-  refRect.name = "Reference Screenshot (Locked)";
-  refRect.x = doc.root.bounds.x;
-  refRect.y = doc.root.bounds.y;
+  refRect.name = label
+    ? `${label} — Reference Screenshot (Locked)`
+    : "Reference Screenshot (Locked)";
+  refRect.x = doc.root.bounds.x + offsetX;
+  refRect.y = doc.root.bounds.y + offsetY;
   refRect.resize(doc.canvas.width, doc.canvas.height);
 
   const image = figma.createImage(referenceImage);
@@ -596,7 +605,12 @@ export async function renderDesignDocument(
     });
 
     if (payload.referenceImage && payload.referenceImage.length > 0) {
-      placeReferenceLayer(payload.referenceImage, doc);
+      placeReferenceLayer(
+        payload.referenceImage,
+        doc,
+        -(doc.canvas.width + 48),
+        0
+      );
     }
 
     const tasks = flattenTree(doc.root);
@@ -683,6 +697,215 @@ export async function renderDesignDocument(
     postMessage({
       type: "ERROR",
       message: `Failed to render design: ${message}`,
+    });
+  }
+}
+
+export async function renderBatchDesignDocuments(
+  payload: RenderBatchPayload,
+  postMessage: PostMessageFn
+): Promise<void> {
+  const startedAt = Date.now();
+  const items = payload.items ?? [];
+  if (items.length === 0) {
+    postMessage({
+      type: "ERROR",
+      message: "Batch payload contains no IR documents.",
+    });
+    return;
+  }
+
+  const columns = Math.max(1, Math.floor(payload.columns ?? 3));
+  const gapX = Math.max(0, payload.gapX ?? 160);
+  const gapY = Math.max(0, payload.gapY ?? 160);
+  const refGap = 40;
+
+  postMessage({
+    type: "PROGRESS",
+    percent: 5,
+    stage: `Validating ${items.length} batch IR documents...`,
+  });
+
+  const validated: Array<{
+    name: string;
+    doc: DesignDocument;
+    images: Record<string, Uint8Array>;
+    referenceImage?: Uint8Array;
+  }> = [];
+  const validationErrors: string[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const parsed = DesignDocumentSchema.safeParse(item.ir);
+    const label = item.name || `Screen ${i + 1}`;
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      validationErrors.push(
+        `${label}: ${firstIssue?.path.join(".") || "root"} ${firstIssue?.message ?? "Invalid IR"}`
+      );
+      continue;
+    }
+    validated.push({
+      name: label,
+      doc: parsed.data,
+      images: item.images ?? {},
+      referenceImage: item.referenceImage,
+    });
+  }
+
+  if (validated.length === 0) {
+    postMessage({
+      type: "ERROR",
+      message: "No valid IR v1 documents found in batch.",
+      details: validationErrors,
+    });
+    return;
+  }
+
+  try {
+    postMessage({
+      type: "PROGRESS",
+      percent: 10,
+      stage: "Preloading fonts across batch...",
+    });
+    const allFontsMap = new Map<string, FontDescriptor>();
+    for (const entry of validated) {
+      for (const font of collectUniqueFonts(entry.doc.root)) {
+        allFontsMap.set(fontKey(font), font);
+      }
+    }
+    const fontMap = await preloadFonts(
+      Array.from(allFontsMap.values()),
+      (font) => figma.loadFontAsync(font),
+      6
+    );
+
+    const createdRoots: SceneNode[] = [];
+    let totalNodes = 0;
+    let cursorX = 0;
+    let cursorY = 0;
+    let rowMaxHeight = 0;
+
+    for (let idx = 0; idx < validated.length; idx++) {
+      const entry = validated[idx];
+      const { doc, images, referenceImage, name } = entry;
+      const col = idx % columns;
+      if (col === 0 && idx > 0) {
+        cursorX = 0;
+        cursorY += rowMaxHeight + gapY;
+        rowMaxHeight = 0;
+      }
+
+      const hasRef = Boolean(referenceImage && referenceImage.length > 0);
+      const canvasOffsetX = hasRef ? cursorX + doc.canvas.width + refGap : cursorX;
+      const canvasOffsetY = cursorY;
+
+      if (hasRef && referenceImage) {
+        placeReferenceLayer(referenceImage, doc, cursorX, cursorY, name);
+      }
+
+      const imageHashCache = new Map<string, string>();
+      const tasks = flattenTree(doc.root);
+      const frameRegistry = new Map<string, FrameNode>();
+      const boundsRegistry = new Map<string, Bounds>();
+      let rootFrame: FrameNode | null = null;
+
+      await processInChunks(
+        tasks,
+        (task) => {
+          const parentFrame = task.parentId
+            ? (frameRegistry.get(task.parentId) ?? null)
+            : null;
+
+          let created: SceneNode;
+          if (task.node.type === "FRAME") {
+            const frame = createFrameNode(
+              task.node,
+              task.isRoot,
+              doc,
+              images,
+              imageHashCache
+            );
+            if (task.isRoot) {
+              frame.name = `${name} — ${frame.name}`;
+              frame.x = canvasOffsetX;
+              frame.y = canvasOffsetY;
+              rootFrame = frame;
+            }
+            frameRegistry.set(task.node.id, frame);
+            boundsRegistry.set(task.node.id, task.node.bounds);
+            created = frame;
+          } else if (task.node.type === "TEXT") {
+            created = createTextNode(task.node, fontMap, images, imageHashCache);
+          } else if (task.node.type === "IMAGE") {
+            created = createImageNode(task.node, images, imageHashCache);
+          } else {
+            created = createVectorNode(task.node);
+          }
+
+          if (parentFrame) {
+            parentFrame.appendChild(created);
+            const parentBounds = task.parentId
+              ? boundsRegistry.get(task.parentId)
+              : undefined;
+            applyChildLayoutProps(created, task.node, parentFrame);
+            const usesRelativeCoords =
+              parentFrame.layoutMode === "NONE" ||
+              task.node.layoutPositioning === "ABSOLUTE";
+            if (
+              usesRelativeCoords &&
+              parentBounds &&
+              "x" in created &&
+              "y" in created
+            ) {
+              created.x = task.node.bounds.x - parentBounds.x;
+              created.y = task.node.bounds.y - parentBounds.y;
+            }
+          } else {
+            figma.currentPage.appendChild(created);
+          }
+        },
+        { chunkSize: DEFAULT_CHUNK_SIZE }
+      );
+
+      totalNodes += tasks.length;
+      if (rootFrame) {
+        createdRoots.push(rootFrame);
+      }
+
+      const cellWidth = hasRef
+        ? doc.canvas.width * 2 + refGap
+        : doc.canvas.width;
+      cursorX += cellWidth + gapX;
+      rowMaxHeight = Math.max(rowMaxHeight, doc.canvas.height);
+
+      const percent = 15 + Math.round(((idx + 1) / validated.length) * 83);
+      postMessage({
+        type: "PROGRESS",
+        percent: Math.min(98, percent),
+        stage: `Imported ${idx + 1}/${validated.length}: ${name}`,
+      });
+    }
+
+    if (createdRoots.length > 0) {
+      figma.currentPage.selection = createdRoots;
+      figma.viewport.scrollAndZoomIntoView(createdRoots);
+    }
+
+    postMessage({ type: "PROGRESS", percent: 100, stage: "Batch import complete" });
+    postMessage({
+      type: "COMPLETE",
+      nodeCount: totalNodes,
+      durationMs: Date.now() - startedAt,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Unexpected Figma batch rendering error";
+    postMessage({
+      type: "ERROR",
+      message: `Failed to render batch: ${message}`,
     });
   }
 }

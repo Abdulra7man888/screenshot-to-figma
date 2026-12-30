@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from io import BytesIO
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
 from PIL import Image
 
 from vision_pipeline.color_sampler import (
+    detect_text_decoration,
     sample_canvas_background,
     sample_region_colors,
     sample_text_typography,
@@ -17,11 +19,15 @@ from vision_pipeline.detector import (
     ElementDetector,
     OmniParserDetector,
     OpenCVContourDetector,
+    SAM2BoxRefiner,
     _divider_overlaps_ocr_band,
+    _estimate_corner_radius,
     _estimate_dpi_scale,
     _is_circular_avatar,
+    apply_photo_protection,
+    detect_full_bleed_surface_bands,
 )
-from vision_pipeline.icon_matcher import match_lucide_icon
+from vision_pipeline.icon_matcher import SigLIPIconMatcher, match_lucide_icon
 from vision_pipeline.models import (
     BoundingBox,
     DetectedElement,
@@ -35,6 +41,10 @@ from vision_pipeline.nms import (
     containment_ratio,
 )
 from vision_pipeline.ocr import OCREngine, create_default_ocr_engine
+from vision_pipeline.semantic_planner import (
+    SemanticLayoutPlanner,
+    plan_to_elements,
+)
 from vision_pipeline.vectorizer import (
     _detect_horizontal_gridlines,
     vectorize_candlestick_chart,
@@ -147,8 +157,17 @@ def _filter_icon_misread_ocr(
         if ascii_ratio >= 0.85 and len(stripped) <= 3 and has_cjk:
             continue
 
-        # Drop 1-3 char pure punctuation/dot hallucinations (e.g. ".." on mobile
-        # status-bar cellular signal bars) in the top status bar or overlapping icons.
+        # Drop 1-char symbol OCR ('+', '-', '×') that duplicates an already
+        # detected ICON vector at the exact same location (e.g. '+' inside FAB / Top Up).
+        if stripped in ("+", "-", "×", "x", "X") and icon_boxes and any(
+            containment_ratio(reg.bounds, _expand_box(ib, 4.0, 4.0)) >= 0.65
+            or compute_iou(reg.bounds, ib) >= 0.25
+            for ib in icon_boxes
+        ):
+            continue
+
+        # Drop 1-3 char pure punctuation/dot or mixed-symbol status-bar hallucinations
+        # (e.g. "..", "l،" on mobile status-bar cellular signal/wifi bars).
         is_pure_punct = (
             1 <= len(stripped) <= 3
             and all(
@@ -156,7 +175,24 @@ def _filter_icon_misread_ocr(
                 for ch in stripped
             )
         )
-        if is_pure_punct and img_height > 0 and reg.bounds.y < img_height * 0.065:
+        is_status_bar_noise = (
+            img_height > 0
+            and reg.bounds.y < img_height * 0.065
+            and (
+                is_pure_punct
+                or (
+                    1 <= len(stripped) <= 2
+                    and any(not ch.isalnum() for ch in stripped)
+                    and not any(ch.isdigit() for ch in stripped)
+                )
+                or (
+                    len(stripped) == 1
+                    and stripped in ("l", "I", "i", "|", "1")
+                    and reg.confidence < 0.84
+                )
+            )
+        )
+        if is_status_bar_noise:
             continue
 
         if ascii_ratio >= 0.70 and icon_boxes:
@@ -368,6 +404,8 @@ class VisionPipeline:
         ocr_engine: Optional[OCREngine] = None,
         nms_iou_threshold: float = 0.5,
         containment_threshold: float = 0.85,
+        semantic_planner: Optional[SemanticLayoutPlanner] = None,
+        box_refiner: Optional[SAM2BoxRefiner] = None,
     ) -> None:
         if detector is not None:
             self.detector = detector
@@ -378,25 +416,192 @@ class VisionPipeline:
         self.ocr_engine = ocr_engine or create_default_ocr_engine()
         self.nms_iou_threshold = nms_iou_threshold
         self.containment_threshold = containment_threshold
+        if semantic_planner is not None:
+            self.semantic_planner: Optional[SemanticLayoutPlanner] = semantic_planner
+        elif os.environ.get("SNAPFIGMA_ENABLE_SEMANTIC_PLANNER", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            self.semantic_planner = SemanticLayoutPlanner()
+        else:
+            self.semantic_planner = None
+        self.box_refiner = box_refiner or SAM2BoxRefiner()
 
-    def extract(self, image_bytes: bytes) -> VisionExtractionResult:
+    def extract(
+        self,
+        image_bytes: bytes,
+        *,
+        mode: Optional[str] = None,
+    ) -> VisionExtractionResult:
+        """
+        Extract visual & typographic hierarchy from `image_bytes`.
+        `mode`:
+          - `"deterministic"`: 100% deterministic sub-pixel geometry + local OCR (zero VLM/AI).
+          - `"hybrid"`: Deterministic sub-pixel engine + AI semantic layout planner / SAM2 / SigLIP.
+          - `None`: Uses `self.semantic_planner` if configured on `self`.
+        """
         if not image_bytes:
             raise ValueError("image_bytes must not be empty.")
+
+        norm_mode = mode.strip().lower() if isinstance(mode, str) and mode.strip() else None
+        use_ai = (
+            False
+            if norm_mode == "deterministic"
+            else (True if norm_mode == "hybrid" else (self.semantic_planner is not None))
+        )
 
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
         arr = np.asarray(image, dtype=np.uint8)
         width, height = image.size
-        dpi_scale = _estimate_dpi_scale(width, height)
         canvas_bg = sample_canvas_background(image)
         canvas_bg_rgb = _hex_to_rgb(canvas_bg)
 
         raw_ocr_regions = self.ocr_engine.extract_text(image)
-        if isinstance(self.detector, OpenCVContourDetector):
+        dpi_scale = _estimate_dpi_scale(width, height, ocr_regions=raw_ocr_regions)
+
+        planned_elements: list[DetectedElement] = []
+        active_planner = self.semantic_planner
+        if use_ai and active_planner is None and norm_mode == "hybrid":
+            active_planner = SemanticLayoutPlanner()
+        if use_ai and active_planner is not None:
+            plan = active_planner.plan(image)
+            if plan is not None:
+                planned_elements = self.box_refiner.refine_elements(
+                    image, plan_to_elements(plan)
+                )
+
+        if not use_ai and isinstance(self.detector, OmniParserDetector):
+            detected = OpenCVContourDetector().detect(image, ocr_regions=raw_ocr_regions)
+        elif isinstance(self.detector, OpenCVContourDetector):
             detected = self.detector.detect(image, ocr_regions=raw_ocr_regions)
         else:
             detected = self.detector.detect(image)
+        if planned_elements:
+            detected = [*planned_elements, *detected]
+
+        # Generic full-bleed surface band recovery (e.g. elevated bottom sheets
+        # or split hero/content sections). When the screenshot contains a framed
+        # inner ScreenViewport (e.g. outer Figma/device canvas bezel), scope band
+        # detection strictly inside that viewport so bezel colors never pollute bands.
+        vp_cands = [
+            el.bounds
+            for el in detected
+            if el.kind == "CONTAINER"
+            and width * 0.78 <= el.bounds.width <= width * 0.985
+            and height * 0.78 <= el.bounds.height <= height * 0.985
+        ]
+        if vp_cands:
+            vp_b = max(vp_cands, key=lambda b: b.area)
+            vx1 = max(0, int(round(vp_b.x)))
+            vy1 = max(0, int(round(vp_b.y)))
+            vx2 = min(width, int(round(vp_b.x2)))
+            vy2 = min(height, int(round(vp_b.y2)))
+            # Clamp any full-canvas surface panes (e.g. pane-bottombar, pane-header)
+            # to the inner ScreenViewport so outer bezel pixels never turn panes dark.
+            clamped_detected: list[DetectedElement] = []
+            for el in detected:
+                if el.id.startswith("pane-"):
+                    px1 = max(float(vx1), el.bounds.x)
+                    py1 = max(float(vy1), el.bounds.y)
+                    px2 = min(float(vx2), el.bounds.x2)
+                    py2 = min(float(vy2), el.bounds.y2)
+                    if px2 - px1 >= 16.0 and py2 - py1 >= 12.0:
+                        clamped_detected.append(
+                            el.model_copy(
+                                update={
+                                    "bounds": BoundingBox(
+                                        x=round(px1, 2),
+                                        y=round(py1, 2),
+                                        width=round(px2 - px1, 2),
+                                        height=round(py2 - py1, 2),
+                                    )
+                                }
+                            )
+                        )
+                else:
+                    clamped_detected.append(el)
+            detected = clamped_detected
+            vp_sub = arr[vy1:vy2, vx1:vx2]
+            vp_bg_med = np.median(vp_sub.reshape(-1, 3), axis=0)
+            vp_bg_rgb = (
+                int(round(float(vp_bg_med[0]))),
+                int(round(float(vp_bg_med[1]))),
+                int(round(float(vp_bg_med[2]))),
+            )
+            raw_bands = detect_full_bleed_surface_bands(vp_sub, vp_bg_rgb)
+            surface_bands = [
+                b.model_copy(
+                    update={
+                        "bounds": BoundingBox(
+                            x=round(float(vx1) + b.bounds.x, 2),
+                            y=round(float(vy1) + b.bounds.y, 2),
+                            width=b.bounds.width,
+                            height=b.bounds.height,
+                        )
+                    }
+                )
+                for b in raw_bands
+            ]
+        else:
+            surface_bands = detect_full_bleed_surface_bands(arr, canvas_bg_rgb)
+        for band in surface_bands:
+            already_covered = any(
+                el.kind == "CONTAINER"
+                and compute_iou(el.bounds, band.bounds) >= 0.70
+                for el in detected
+            )
+            if not already_covered:
+                detected.append(band)
+
         ocr_regions = _filter_icon_misread_ocr(
             raw_ocr_regions, detected, img_height=height
+        )
+
+        # Convert standalone 1-char 'Q'/'O' magnifying-glass misreads immediately
+        # left of an adjacent text region inside an input/bar into a search ICON.
+        cleaned_ocr_q: list[OCRRegion] = []
+        q_icon_idx = 0
+        for reg in ocr_regions:
+            t_q = reg.text.strip()
+            qb = reg.bounds
+            if (
+                t_q in ("Q", "O")
+                and qb.width <= 26.0 * max(1.0, dpi_scale)
+                and 0.55 <= (qb.width / max(qb.height, 1.0)) <= 1.45
+                and any(
+                    other is not reg
+                    and len(other.text.strip()) >= 4
+                    and 0.0 <= (other.bounds.x - qb.x2) <= qb.width * 2.4
+                    and (min(qb.y2, other.bounds.y2) - max(qb.y, other.bounds.y))
+                    >= min(qb.height, other.bounds.height) * 0.45
+                    for other in ocr_regions
+                )
+            ):
+                detected.append(
+                    DetectedElement(
+                        id=f"search-q-icon-{q_icon_idx}",
+                        kind="ICON",
+                        bounds=qb,
+                        confidence=0.92,
+                        icon_name="search",
+                    )
+                )
+                q_icon_idx += 1
+            else:
+                cleaned_ocr_q.append(reg)
+        ocr_regions = cleaned_ocr_q
+        # Photo Protection Rule: suppress all interior contours/cards/icons/OCR
+        # inside verified IMAGE regions (eliminates product-photo shredding),
+        # while guarding against full-canvas or text-heavy misclassifications.
+        detected, ocr_regions = apply_photo_protection(
+            detected,
+            ocr_regions,
+            canvas_width=width,
+            canvas_height=height,
+            full_arr=arr,
+            dpi_scale=dpi_scale,
         )
         ocr_boxes = [reg.bounds for reg in ocr_regions]
 
@@ -504,15 +709,42 @@ class VisionPipeline:
                 and (el.bounds.width / max(el.bounds.height, 1.0)) >= 1.35
                 and el.bounds.height <= 90.0
             ):
-                # Pill buttons containing a flag/icon + OCR label (e.g. "1D",
-                # "USD", "EUR") stay editable BUTTON frames while their inner
-                # circular flag stays a lossless IMAGE crop.
-                reconciled_detected.append(el.model_copy(update={"kind": "BUTTON"}))
+                est_r = _estimate_corner_radius(
+                    arr,
+                    int(round(el.bounds.x)),
+                    int(round(el.bounds.y)),
+                    max(1, int(round(el.bounds.width))),
+                    max(1, int(round(el.bounds.height))),
+                    dpi_scale=dpi_scale,
+                )
+                reconciled_detected.append(
+                    el.model_copy(
+                        update={
+                            "kind": "BUTTON",
+                            "corner_radius": est_r if est_r > 0 else round(el.bounds.height / 2.0, 2),
+                        }
+                    )
+                )
             elif (
                 el.kind == "IMAGE"
                 and ocr_inside >= _TEXT_HEAVY_IMAGE_OCR_THRESHOLD
             ):
-                reconciled_detected.append(el.model_copy(update={"kind": "CONTAINER"}))
+                est_r = _estimate_corner_radius(
+                    arr,
+                    int(round(el.bounds.x)),
+                    int(round(el.bounds.y)),
+                    max(1, int(round(el.bounds.width))),
+                    max(1, int(round(el.bounds.height))),
+                    dpi_scale=dpi_scale,
+                )
+                reconciled_detected.append(
+                    el.model_copy(
+                        update={
+                            "kind": "CONTAINER",
+                            "corner_radius": est_r if est_r > 0 else None,
+                        }
+                    )
+                )
             else:
                 reconciled_detected.append(el)
 
@@ -638,41 +870,80 @@ class VisionPipeline:
 
         # Promote ONLY truly circular filled outer ICON badges enclosing a smaller
         # inner ICON (e.g. dark circular badges behind AWS Cloud & Blue Bottle Coffee)
-        # into circular CONTAINER frames. Leave rounded-square / pentagon outline
-        # icons (e.g. Markets nav icon, Backspace key) untouched as smooth vectors.
+        # Promote circular OR solid-filled rounded-square outer ICON badges enclosing
+        # a smaller inner ICON (e.g. dark circular badges behind AWS Cloud AND solid
+        # colored rounded-square Court badges enclosing white court line vectors)
+        # into CONTAINER frames, while leaving thin-outline icons untouched.
         icon_elements = [el for el in reconciled_detected if el.kind == "ICON"]
         if len(icon_elements) >= 2:
             promoted_detected: list[DetectedElement] = []
             for el in reconciled_detected:
-                if (
+                has_inner_icon = (
                     el.kind == "ICON"
                     and not el.id.startswith("conn-")
-                    and 0.85 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.18
-                    and _is_circular_avatar(
-                        arr,
-                        int(round(el.bounds.x)),
-                        int(round(el.bounds.y)),
-                        max(1, int(round(el.bounds.width))),
-                        max(1, int(round(el.bounds.height))),
-                    )
+                    and 0.78 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.28
                     and any(
                         other is not el
                         and not other.id.startswith("conn-")
-                        and containment_ratio(other.bounds, el.bounds) >= 0.85
-                        and el.bounds.area >= other.bounds.area * 2.5
+                        and containment_ratio(other.bounds, el.bounds) >= 0.80
+                        and el.bounds.area >= other.bounds.area * 1.85
                         and max(other.bounds.width, other.bounds.height)
-                        <= min(el.bounds.width, el.bounds.height) * 0.68
+                        <= max(el.bounds.width, el.bounds.height) * 0.76
                         for other in icon_elements
                     )
-                ):
-                    circ_r = round(min(el.bounds.width, el.bounds.height) / 2.0, 2)
-                    promoted_detected.append(
-                        el.model_copy(
-                            update={"kind": "CONTAINER", "corner_radius": circ_r}
+                )
+                if has_inner_icon:
+                    bx, by = int(round(el.bounds.x)), int(round(el.bounds.y))
+                    bw = max(1, int(round(el.bounds.width)))
+                    bh = max(1, int(round(el.bounds.height)))
+                    if _is_circular_avatar(arr, bx, by, bw, bh, dpi_scale=dpi_scale):
+                        circ_r = round(min(el.bounds.width, el.bounds.height) / 2.0, 2)
+                        promoted_detected.append(
+                            el.model_copy(
+                                update={"kind": "CONTAINER", "corner_radius": circ_r}
+                            )
                         )
-                    )
-                else:
-                    promoted_detected.append(el)
+                        continue
+                    # Check if outer icon is a solid-filled colored rounded-square badge
+                    if min(bw, bh) >= max(20, int(round(24 * min(1.0, dpi_scale)))):
+                        ext_bg_v = np.array(
+                            _sample_exterior_bg_rgb(arr, el.bounds, canvas_bg_rgb),
+                            dtype=np.float32,
+                        )
+                        patch_b = _crop_patch(arr, el.bounds).astype(np.float32)
+                        if patch_b.shape[0] >= 12 and patch_b.shape[1] >= 12:
+                            ins = 4
+                            ring = np.concatenate(
+                                [
+                                    patch_b[ins : ins + 2, ins:-ins].reshape(-1, 3),
+                                    patch_b[-ins - 2 : -ins, ins:-ins].reshape(-1, 3),
+                                    patch_b[ins:-ins, ins : ins + 2].reshape(-1, 3),
+                                    patch_b[ins:-ins, -ins - 2 : -ins].reshape(-1, 3),
+                                ],
+                                axis=0,
+                            )
+                            if ring.shape[0] >= 8:
+                                ring_med = np.median(ring, axis=0)
+                                ring_unif = float(
+                                    np.mean(np.linalg.norm(ring - ring_med, axis=1) <= 20.0)
+                                )
+                                if (
+                                    ring_unif >= 0.68
+                                    and float(np.linalg.norm(ring_med - ext_bg_v)) >= 14.0
+                                ):
+                                    est_r = _estimate_corner_radius(
+                                        arr, bx, by, bw, bh, dpi_scale=dpi_scale
+                                    )
+                                    promoted_detected.append(
+                                        el.model_copy(
+                                            update={
+                                                "kind": "CONTAINER",
+                                                "corner_radius": est_r if est_r > 0 else 8.0,
+                                            }
+                                        )
+                                    )
+                                    continue
+                promoted_detected.append(el)
             reconciled_detected = promoted_detected
 
         # Drop mangled CONTAINER contours that overlap verified vertical timeline
@@ -823,32 +1094,45 @@ class VisionPipeline:
             merged = [el for el in merged if el.id not in flag_drop_ids] + flag_add
 
         # Identify toggle switches (pill track + circular thumb, zero OCR text)
-        # so we strip spurious antialiased border edges and center thumbs cleanly.
+        # including BOTH enclosed-thumb pills AND split crescent+thumb pairs
+        # (when a white thumb on a white card breaks the outer pill contour).
         toggle_track_ids: set[str] = set()
+        toggle_track_bounds: dict[str, tuple[BoundingBox, Optional[str]]] = {}
         toggle_thumb_updates: dict[str, BoundingBox] = {}
         toggle_drop_ids: set[str] = set()
+        min_tog_h = 14.0 * min(1.0, dpi_scale)
+        max_tog_h = 46.0 * max(1.0, dpi_scale)
         for track in merged:
-            if track.kind not in ("BUTTON", "CONTAINER"):
+            if track.kind not in ("BUTTON", "CONTAINER", "ICON"):
                 continue
             tw, th = track.bounds.width, track.bounds.height
-            if not (16.0 * dpi_scale <= th <= 44.0 * dpi_scale and 1.45 <= (tw / max(th, 1.0)) <= 2.35):
+            if not (min_tog_h <= th <= max_tog_h and 1.42 <= (tw / max(th, 1.0)) <= 2.38):
                 continue
             if _count_ocr_centers_inside(track.bounds, ocr_regions) > 0:
                 continue
-            if track.corner_radius is None or track.corner_radius < th * 0.35:
+            tr_rad = track.corner_radius
+            if tr_rad is None:
+                tr_rad = _estimate_corner_radius(
+                    arr,
+                    int(round(track.bounds.x)),
+                    int(round(track.bounds.y)),
+                    max(1, int(round(tw))),
+                    max(1, int(round(th))),
+                    dpi_scale=dpi_scale,
+                )
+            if tr_rad < th * 0.30:
                 continue
             inner_cands = [
                 el
                 for el in merged
                 if el is not track
                 and el.kind in ("CONTAINER", "BUTTON", "ICON")
-                and containment_ratio(el.bounds, track.bounds) >= 0.80
-                and 0.78 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.28
-                and th * 0.55 <= el.bounds.height <= th * 0.98
+                and containment_ratio(el.bounds, track.bounds) >= 0.78
+                and 0.75 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.32
+                and th * 0.52 <= el.bounds.height <= th * 0.98
             ]
             if not inner_cands:
                 continue
-            # Pick the cleanest circular thumb and drop duplicate inner fragments
             thumb = max(inner_cands, key=lambda c: c.bounds.area)
             toggle_track_ids.add(track.id)
             for extra in merged:
@@ -862,7 +1146,6 @@ class VisionPipeline:
             inset = max(2.0, round((th - thumb.bounds.height) / 2.0, 1))
             inset = max(2.0, min(inset, th * 0.16))
             diam = round(max(8.0, th - 2.0 * inset), 2)
-            # Snap thumb cleanly to left (OFF) or right (ON) side of pill track
             thumb_cx = thumb.bounds.x + thumb.bounds.width / 2.0
             track_cx = track.bounds.x + tw / 2.0
             new_tx = (
@@ -874,10 +1157,396 @@ class VisionPipeline:
             toggle_thumb_updates[thumb.id] = BoundingBox(
                 x=new_tx, y=new_ty, width=diam, height=diam
             )
+
         if toggle_drop_ids:
             merged = [el for el in merged if el.id not in toggle_drop_ids]
+            toggle_drop_ids = set()
+
+        existing_toggle_tracks = [el.bounds for el in merged if el.id in toggle_track_ids]
+
+        # Case 2: Split crescent + white circular thumb pair
+        for cresc in merged:
+            if (
+                cresc.id in toggle_track_ids
+                or cresc.id in toggle_thumb_updates
+                or cresc.id in toggle_drop_ids
+                or cresc.kind not in ("ICON", "CONTAINER", "BUTTON")
+                or any(containment_ratio(cresc.bounds, tb) >= 0.50 for tb in existing_toggle_tracks)
+            ):
+                continue
+            cw_t, ch_t = cresc.bounds.width, cresc.bounds.height
+            if not (min_tog_h <= ch_t <= max_tog_h and 0.75 <= (cw_t / max(ch_t, 1.0)) <= 1.55):
+                continue
+            if _count_ocr_centers_inside(cresc.bounds, ocr_regions) > 0:
+                continue
+            # Look for an overlapping/touching white circular thumb on the same row
+            partner_thumbs = [
+                el
+                for el in merged
+                if el is not cresc
+                and el.id not in toggle_track_ids
+                and el.id not in toggle_thumb_updates
+                and el.kind in ("ICON", "CONTAINER", "BUTTON")
+                and 0.78 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
+                and ch_t * 0.62 <= el.bounds.height <= ch_t * 0.94
+                and abs(el.bounds.cy - cresc.bounds.cy) <= 3.0
+                and max(cresc.bounds.x, el.bounds.x) <= min(cresc.bounds.x2, el.bounds.x2) + 2.0
+                and _count_ocr_centers_inside(el.bounds, ocr_regions) == 0
+            ]
+            if len(partner_thumbs) != 1:
+                continue
+            p_thumb = partner_thumbs[0]
+            ux1 = min(cresc.bounds.x, p_thumb.bounds.x)
+            uy1 = cresc.bounds.y
+            ux2 = max(cresc.bounds.x2, p_thumb.bounds.x2)
+            uw_raw = ux2 - ux1
+            if not (1.42 <= (uw_raw / max(ch_t, 1.0)) <= 2.35):
+                continue
+            # Verify p_thumb interior is bright white/near-white and cresc has saturated/contrasting track color
+            tp_patch = _crop_patch(arr, p_thumb.bounds).astype(np.float32)
+            cr_patch = _crop_patch(arr, cresc.bounds).astype(np.float32)
+            if tp_patch.size == 0 or cr_patch.size == 0:
+                continue
+            tp_core = tp_patch[2:-2, 2:-2].reshape(-1, 3) if min(tp_patch.shape[:2]) > 6 else tp_patch.reshape(-1, 3)
+            tp_med = np.median(tp_core, axis=0)
+            if float(np.min(tp_med)) < 228.0:
+                continue
+            # Sample uncovered side of crescent away from p_thumb
+            if p_thumb.bounds.cx >= cresc.bounds.cx:
+                side_w = max(2, int(round(p_thumb.bounds.x - cresc.bounds.x)) - 1)
+                cr_side = cr_patch[3:-3, 2 : max(3, min(cr_patch.shape[1] - 1, side_w))].reshape(-1, 3)
+            else:
+                side_x = max(1, int(round(p_thumb.bounds.x2 - cresc.bounds.x)) + 1)
+                cr_side = cr_patch[3:-3, min(cr_patch.shape[1] - 2, side_x) : -2].reshape(-1, 3)
+            if cr_side.shape[0] < 6:
+                continue
+            cr_med = np.median(cr_side, axis=0)
+            if float(np.linalg.norm(cr_med - tp_med)) < 36.0:
+                continue
+            tr_hex = f"#{int(round(cr_med[0])):02X}{int(round(cr_med[1])):02X}{int(round(cr_med[2])):02X}"
+            inset = max(2.0, round((ch_t - p_thumb.bounds.height) / 2.0, 1))
+            if p_thumb.bounds.cx >= cresc.bounds.cx:
+                full_box = BoundingBox(
+                    x=round(cresc.bounds.x, 2),
+                    y=round(uy1, 2),
+                    width=round((p_thumb.bounds.x2 + inset) - cresc.bounds.x, 2),
+                    height=round(ch_t, 2),
+                )
+                diam = round(max(8.0, ch_t - 2.0 * inset), 2)
+                thumb_box = BoundingBox(
+                    x=round(full_box.x2 - inset - diam, 2),
+                    y=round(uy1 + inset, 2),
+                    width=diam,
+                    height=diam,
+                )
+            else:
+                full_x = round(max(0.0, p_thumb.bounds.x - inset), 2)
+                full_box = BoundingBox(
+                    x=full_x,
+                    y=round(uy1, 2),
+                    width=round(cresc.bounds.x2 - full_x, 2),
+                    height=round(ch_t, 2),
+                )
+                diam = round(max(8.0, ch_t - 2.0 * inset), 2)
+                thumb_box = BoundingBox(
+                    x=round(full_x + inset, 2),
+                    y=round(uy1 + inset, 2),
+                    width=diam,
+                    height=diam,
+                )
+            toggle_track_ids.add(cresc.id)
+            toggle_track_bounds[cresc.id] = (full_box, tr_hex)
+            toggle_thumb_updates[p_thumb.id] = thumb_box
+            for dup_tr in merged:
+                if (
+                    dup_tr is not cresc
+                    and dup_tr is not p_thumb
+                    and dup_tr.id not in toggle_track_ids
+                    and dup_tr.id not in toggle_thumb_updates
+                    and compute_iou(dup_tr.bounds, full_box) >= 0.58
+                ):
+                    toggle_drop_ids.add(dup_tr.id)
+
+        if toggle_drop_ids:
+            merged = [el for el in merged if el.id not in toggle_drop_ids]
+        if toggle_track_bounds:
+            merged = [
+                el.model_copy(update={"bounds": toggle_track_bounds[el.id][0]})
+                if el.id in toggle_track_bounds
+                else el
+                for el in merged
+            ]
+
+        # Drop MORPH_CLOSE-bridged phantom pills that accidentally fused two
+        # separate side-by-side circular avatars/buttons across a 2-4px gap
+        # (e.g. 'LH' circle + '+' circle fused into a 55x25 pill).
+        bridged_drop_ids: set[str] = set()
+        for cand_p in merged:
+            if cand_p.kind not in ("BUTTON", "CONTAINER") or cand_p.id in toggle_track_ids:
+                continue
+            pw, ph = cand_p.bounds.width, cand_p.bounds.height
+            if not (16.0 * min(1.0, dpi_scale) <= ph <= 68.0 * max(1.0, dpi_scale)):
+                continue
+            if not (1.65 <= (pw / max(ph, 1.0)) <= 3.35):
+                continue
+            inner_sq = sorted(
+                [
+                    other
+                    for other in merged
+                    if other is not cand_p
+                    and other.kind in ("IMAGE", "CONTAINER", "BUTTON", "ICON")
+                    and containment_ratio(other.bounds, cand_p.bounds) >= 0.78
+                    and 0.75 <= (other.bounds.width / max(other.bounds.height, 1.0)) <= 1.32
+                    and other.bounds.height >= ph * 0.76
+                ],
+                key=lambda e: e.bounds.x,
+            )
+            if len(inner_sq) >= 2 and inner_sq[0].bounds.x2 <= inner_sq[-1].bounds.x + 2.0:
+                span_cov = (inner_sq[-1].bounds.x2 - inner_sq[0].bounds.x) / max(pw, 1.0)
+                gx1 = int(round(inner_sq[0].bounds.x2))
+                gx2 = int(round(inner_sq[1].bounds.x))
+                gy1 = max(0, int(round(cand_p.bounds.y)) + 2)
+                gy2 = min(height, int(round(cand_p.bounds.y2)) - 2)
+                if span_cov >= 0.80 and gx2 > gx1 and gy2 > gy1 + 4:
+                    ext_bg_p = np.array(
+                        _sample_exterior_bg_rgb(arr, cand_p.bounds, canvas_bg_rgb),
+                        dtype=np.float32,
+                    )
+                    gap_strip = arr[gy1:gy2, gx1:gx2, :3].astype(np.float32).reshape(-1, 3)
+                    if float(np.linalg.norm(np.median(gap_strip, axis=0) - ext_bg_p)) <= 16.0:
+                        bridged_drop_ids.add(cand_p.id)
+        if bridged_drop_ids:
+            merged = [el for el in merged if el.id not in bridged_drop_ids]
+
+        # Normalize baseline-aligned vertical bar-chart series (>= 4 equal-width
+        # 0-OCR bars sharing a bottom y2 baseline) uniformly to CONTAINER frames
+        # with harmonized rounded corners so bars never split across ICON vs CONTAINER.
+        bar_cands = [
+            el
+            for el in merged
+            if el.kind in ("ICON", "CONTAINER", "BUTTON")
+            and el.id not in toggle_track_ids
+            and el.id not in toggle_thumb_updates
+            and 10.0 * min(1.0, dpi_scale) <= el.bounds.width <= 72.0 * max(1.0, dpi_scale)
+            and el.bounds.height >= 10.0 * min(1.0, dpi_scale)
+            and _count_ocr_centers_inside(el.bounds, ocr_regions) == 0
+        ]
+        bar_series_ids: dict[str, float] = {}
+        used_bar_ids: set[str] = set()
+        phantom_bar_gap_ids: set[str] = set()
+        w_tol = max(3.0, 3.5 * dpi_scale)
+        y2_tol = max(3.5, 4.0 * dpi_scale)
+        for anchor in sorted(
+            bar_cands,
+            key=lambda b: (b.id.startswith("micon-"), b.bounds.y2, b.bounds.x),
+        ):
+            if anchor.id in used_bar_ids:
+                continue
+            series = [
+                other
+                for other in bar_cands
+                if other.id not in used_bar_ids
+                and abs(other.bounds.width - anchor.bounds.width) <= w_tol
+                and abs(other.bounds.y2 - anchor.bounds.y2) <= y2_tol
+            ]
+            series.sort(key=lambda b: (b.bounds.x, b.id.startswith("micon-")))
+            # Filter out horizontally overlapping duplicates within the series
+            dedup_series: list[DetectedElement] = []
+            for item in series:
+                if not dedup_series or item.bounds.x >= dedup_series[-1].bounds.x2 - 2.0:
+                    dedup_series.append(item)
+            if len(dedup_series) >= 4:
+                # Must exhibit genuine bar-height variation (not a row of identical square icons)
+                hs = [b.bounds.height for b in dedup_series]
+                if max(hs) - min(hs) >= max(8.0, 10.0 * min(1.0, dpi_scale)):
+                    radii = [
+                        b.corner_radius
+                        if (b.corner_radius is not None and b.corner_radius > 0)
+                        else _estimate_corner_radius(
+                            arr,
+                            int(round(b.bounds.x)),
+                            int(round(b.bounds.y)),
+                            max(1, int(round(b.bounds.width))),
+                            max(1, int(round(b.bounds.height))),
+                            dpi_scale=dpi_scale,
+                        )
+                        for b in dedup_series
+                    ]
+                    pos_r = sorted(
+                        r for r in radii if 1.5 <= r <= anchor.bounds.width * 0.42
+                    )
+                    shared_r = (
+                        float(pos_r[len(pos_r) // 2])
+                        if pos_r
+                        else round(min(6.0, anchor.bounds.width * 0.22), 1)
+                    )
+                    s_min_y = min(b.bounds.y for b in dedup_series)
+                    s_max_y2 = max(b.bounds.y2 for b in dedup_series)
+                    for b in dedup_series:
+                        used_bar_ids.add(b.id)
+                        bar_series_ids[b.id] = shared_r
+                    # Immediately block any overlapping gap-straddling candidates in this band
+                    # so they cannot form a second overlapping phantom bar series.
+                    for other_c in bar_cands:
+                        if other_c.id in used_bar_ids:
+                            continue
+                        if (
+                            abs(other_c.bounds.y2 - s_max_y2) <= y2_tol * 2.0
+                            and other_c.bounds.y >= s_min_y - 6.0
+                            and any(
+                                min(other_c.bounds.x2, rb.bounds.x2)
+                                - max(other_c.bounds.x, rb.bounds.x)
+                                >= 3.0
+                                for rb in dedup_series
+                            )
+                        ):
+                            used_bar_ids.add(other_c.id)
+                            phantom_bar_gap_ids.add(other_c.id)
+        if phantom_bar_gap_ids:
+            merged = [el for el in merged if el.id not in phantom_bar_gap_ids]
+
+        # Decompose standalone filled/stroked near-square icon buttons & circles
+        # (e.g. 36x35 dark Filter button with 3 white lines, 33x32 white Bell circle,
+        # 26x23 outlined '+' circle) into an outer CONTAINER frame + child ICON vector.
+        shell_promotions: dict[str, tuple[float, Optional[str]]] = {}
+        synthesized_inner_icons: list[DetectedElement] = []
+        synth_idx = 0
+        min_shell = max(16.0, 20.0 * min(1.0, dpi_scale))
+        max_shell = 64.0 * max(1.0, dpi_scale)
+        for cand_s in merged:
+            if (
+                cand_s.id in bar_series_ids
+                or cand_s.id in toggle_track_ids
+                or cand_s.id in toggle_thumb_updates
+                or cand_s.kind not in ("ICON", "CONTAINER", "BUTTON")
+            ):
+                continue
+            sw, sh = cand_s.bounds.width, cand_s.bounds.height
+            if not (min_shell <= sw <= max_shell and min_shell <= sh <= max_shell):
+                continue
+            if not (0.78 <= (sw / max(sh, 1.0)) <= 1.28):
+                continue
+            if _count_ocr_centers_inside(cand_s.bounds, ocr_regions) > 0:
+                continue
+            # Skip if it already encloses a child ICON/CONTAINER
+            if any(
+                other is not cand_s
+                and other.bounds.area < cand_s.bounds.area * 0.75
+                and containment_ratio(other.bounds, cand_s.bounds) >= 0.78
+                for other in merged
+            ):
+                continue
+
+            bx, by = int(round(cand_s.bounds.x)), int(round(cand_s.bounds.y))
+            bw, bh = max(1, int(round(sw))), max(1, int(round(sh)))
+            spatch = _crop_patch(arr, cand_s.bounds).astype(np.float32)
+            ph_s, pw_s = spatch.shape[:2]
+            if ph_s < 16 or pw_s < 16:
+                continue
+            ext_bg_s = np.array(
+                _sample_exterior_bg_rgb(arr, cand_s.bounds, canvas_bg_rgb),
+                dtype=np.float32,
+            )
+            is_circ_shell = _is_circular_avatar(arr, bx, by, bw, bh, dpi_scale=dpi_scale)
+            cy_s, cx_s = (ph_s - 1) / 2.0, (pw_s - 1) / 2.0
+            rad_s = min(ph_s, pw_s) / 2.0
+            yy_s, xx_s = np.ogrid[:ph_s, :pw_s]
+            rr_s = np.sqrt((xx_s - cx_s) ** 2 + (yy_s - cy_s) ** 2)
+
+            if is_circ_shell:
+                shell_ring = spatch[(rr_s >= rad_s * 0.56) & (rr_s <= rad_s * 0.80)]
+            else:
+                ins = max(3, min(6, min(ph_s, pw_s) // 6))
+                shell_ring = np.concatenate(
+                    [
+                        spatch[ins : ins + 2, ins:-ins].reshape(-1, 3),
+                        spatch[-ins - 2 : -ins, ins:-ins].reshape(-1, 3),
+                        spatch[ins:-ins, ins : ins + 2].reshape(-1, 3),
+                        spatch[ins:-ins, -ins - 2 : -ins].reshape(-1, 3),
+                    ],
+                    axis=0,
+                )
+            if shell_ring.shape[0] < 12:
+                continue
+            shell_col = np.median(shell_ring, axis=0)
+            ring_uniform = float(
+                np.mean(np.linalg.norm(shell_ring - shell_col, axis=1) <= 18.0)
+            )
+            # Check either contrasting solid shell fill OR distinct circular rim stroke
+            rim_px = spatch[(rr_s >= rad_s * 0.82) & (rr_s <= rad_s * 1.02)]
+            has_rim_stroke = (
+                rim_px.shape[0] >= 8
+                and float(np.mean(np.linalg.norm(rim_px - shell_col, axis=1) >= 15.0)) >= 0.14
+            )
+            if ring_uniform < 0.72:
+                continue
+            if float(np.linalg.norm(shell_col - ext_bg_s)) < 11.0 and not has_rim_stroke:
+                continue
+
+            # Extract central symbol contrasting against shell_col (inset >= 22%)
+            c_ins_y = max(4, int(round(ph_s * 0.22)))
+            c_ins_x = max(4, int(round(pw_s * 0.22)))
+            core_sub = spatch[c_ins_y : ph_s - c_ins_y, c_ins_x : pw_s - c_ins_x]
+            if core_sub.size == 0:
+                continue
+            sym_mask = np.linalg.norm(core_sub - shell_col, axis=2) >= 24.0
+            sym_ratio = float(np.mean(sym_mask))
+            if not (0.025 <= sym_ratio <= 0.58):
+                continue
+            # Symbol must not bleed continuously through the outer shell ring
+            if float(np.mean(np.linalg.norm(shell_ring - shell_col, axis=1) >= 28.0)) > 0.14:
+                continue
+            ys_sym, xs_sym = np.nonzero(sym_mask)
+            if ys_sym.size < 4:
+                continue
+            ix1 = max(2, c_ins_x + int(xs_sym.min()) - 1)
+            iy1 = max(2, c_ins_y + int(ys_sym.min()) - 1)
+            ix2 = min(pw_s - 2, c_ins_x + int(xs_sym.max()) + 2)
+            iy2 = min(ph_s - 2, c_ins_y + int(ys_sym.max()) + 2)
+            if (ix2 - ix1) < 4 or (iy2 - iy1) < 4:
+                continue
+
+            shell_rad = (
+                round(min(sw, sh) / 2.0, 2)
+                if (is_circ_shell or has_rim_stroke)
+                else (
+                    _estimate_corner_radius(arr, bx, by, bw, bh, dpi_scale=dpi_scale)
+                    or round(min(sw, sh) * 0.26, 1)
+                )
+            )
+            rim_hex: Optional[str] = None
+            if has_rim_stroke:
+                dist_r = np.linalg.norm(rim_px - shell_col, axis=1) >= 16.0
+                s_col = np.median(rim_px[dist_r], axis=0)
+                rim_hex = f"#{int(round(s_col[0])):02X}{int(round(s_col[1])):02X}{int(round(s_col[2])):02X}"
+            shell_promotions[cand_s.id] = (float(shell_rad), rim_hex)
+            synthesized_inner_icons.append(
+                DetectedElement(
+                    id=f"inner-icon-{synth_idx}",
+                    kind="ICON",
+                    bounds=BoundingBox(
+                        x=round(cand_s.bounds.x + float(ix1), 2),
+                        y=round(cand_s.bounds.y + float(iy1), 2),
+                        width=round(float(ix2 - ix1), 2),
+                        height=round(float(iy2 - iy1), 2),
+                    ),
+                    confidence=0.90,
+                )
+            )
+            synth_idx += 1
+
+        if synthesized_inner_icons:
+            merged = [*merged, *synthesized_inner_icons]
 
         colored: list[DetectedElement] = []
+        disabled_siglip = (
+            None
+            if use_ai
+            else SigLIPIconMatcher(
+                index_path=Path("__disabled__"),
+                onnx_model_path=Path("__disabled__"),
+            )
+        )
         for el in merged:
             if el.kind == "TEXT":
                 sampled, weight_hint, family_hint, styled_runs, size_hint = (
@@ -885,6 +1554,9 @@ class VisionPipeline:
                         image, el.bounds, el.text or "", full_arr=arr
                     )
                 )
+                t_patch = _crop_patch(arr, el.bounds)
+                bg_vec = np.array(_hex_to_rgb(sampled.background_hex), dtype=np.float32)
+                deco_hint = detect_text_decoration(t_patch, bg_vec, el.text)
                 colored.append(
                     el.model_copy(
                         update={
@@ -893,18 +1565,31 @@ class VisionPipeline:
                             "font_size_hint": size_hint,
                             "font_weight_hint": weight_hint,
                             "font_family_hint": family_hint,
+                            "text_decoration_hint": deco_hint,  # type: ignore[dict-item]
                             "styled_runs": styled_runs,
                         }
                     )
                 )
                 continue
 
+            eff_kind = el.kind
+            eff_radius = el.corner_radius
+            if el.id in toggle_track_ids:
+                eff_kind = "CONTAINER"
+                eff_radius = round(el.bounds.height / 2.0, 2)
+            elif el.id in bar_series_ids:
+                eff_kind = "CONTAINER"
+                eff_radius = bar_series_ids[el.id]
+            elif el.id in shell_promotions:
+                eff_kind = "CONTAINER"
+                eff_radius = shell_promotions[el.id][0]
+
             is_circular = (
-                el.corner_radius is not None
-                and el.corner_radius >= min(el.bounds.width, el.bounds.height) * 0.45
+                eff_radius is not None
+                and eff_radius >= min(el.bounds.width, el.bounds.height) * 0.45
                 and 0.8 <= (el.bounds.width / max(el.bounds.height, 1.0)) <= 1.25
             )
-            detect_effects = el.kind in ("CONTAINER", "BUTTON", "INPUT") and not el.id.startswith("pane-")
+            detect_effects = eff_kind in ("CONTAINER", "BUTTON", "INPUT") and not el.id.startswith("pane-")
             enclosed_children = (
                 [
                     other.bounds
@@ -913,7 +1598,7 @@ class VisionPipeline:
                     and other.bounds.area < el.bounds.area * 0.88
                     and containment_ratio(other.bounds, el.bounds) >= 0.70
                 ]
-                if (el.kind == "CONTAINER" and el.bounds.width >= 100.0 and el.bounds.height >= 60.0)
+                if (eff_kind == "CONTAINER" and el.bounds.width >= 100.0 and el.bounds.height >= 60.0)
                 else []
             )
             sampled = sample_region_colors(
@@ -930,23 +1615,50 @@ class VisionPipeline:
                 else None
             )
             updates: dict[str, object] = {
+                "kind": eff_kind,
+                "corner_radius": eff_radius,
                 "colors": sampled,
                 "stroke_hex": stroke,
             }
 
             if el.id in toggle_track_ids:
+                updates["kind"] = "CONTAINER"
                 updates["stroke_hex"] = None
                 updates["corner_radius"] = round(el.bounds.height / 2.0, 2)
-                updates["colors"] = sampled.model_copy(update={"stroke_hex": None})
+                tr_override = (
+                    toggle_track_bounds[el.id][1]
+                    if el.id in toggle_track_bounds
+                    else None
+                )
+                updates["colors"] = sampled.model_copy(
+                    update={
+                        "background_hex": tr_override or sampled.background_hex,
+                        "stroke_hex": None,
+                    }
+                )
             elif el.id in toggle_thumb_updates:
                 new_tb = toggle_thumb_updates[el.id]
                 updates["kind"] = "CONTAINER"
                 updates["bounds"] = new_tb
                 updates["corner_radius"] = round(new_tb.height / 2.0, 2)
                 updates["stroke_hex"] = None
+                updates["colors"] = sampled.model_copy(
+                    update={"background_hex": "#FFFFFF", "stroke_hex": None}
+                )
+            elif el.id in bar_series_ids:
+                updates["kind"] = "CONTAINER"
+                updates["corner_radius"] = bar_series_ids[el.id]
+                updates["stroke_hex"] = None
                 updates["colors"] = sampled.model_copy(update={"stroke_hex": None})
+            elif el.id in shell_promotions:
+                s_rad, s_rim = shell_promotions[el.id]
+                updates["kind"] = "CONTAINER"
+                updates["corner_radius"] = s_rad
+                if s_rim:
+                    updates["stroke_hex"] = s_rim
+                    updates["colors"] = sampled.model_copy(update={"stroke_hex": s_rim})
 
-            if el.kind == "ICON" and el.id not in toggle_thumb_updates:
+            if eff_kind == "ICON" and el.id not in toggle_thumb_updates:
                 patch = _crop_patch(arr, el.bounds)
                 ext_bg_rgb = _sample_exterior_bg_rgb(arr, el.bounds, canvas_bg_rgb)
                 if el.id.startswith("conn-"):
@@ -957,8 +1669,24 @@ class VisionPipeline:
                         updates["colors"] = sampled.model_copy(
                             update={"foreground_hex": fg_hex}
                         )
+                elif el.icon_name:
+                    from vision_pipeline.icon_matcher import render_lucide_svg
+                    from vision_pipeline.color_sampler import sample_peak_text_color
+
+                    fg_hex = sample_peak_text_color(patch, np.array(ext_bg_rgb, dtype=np.float32))
+                    updates["svg_path"] = render_lucide_svg(
+                        el.icon_name,
+                        fg_hex,
+                        max(1, int(round(el.bounds.width))),
+                        max(1, int(round(el.bounds.height))),
+                    )
+                    updates["colors"] = sampled.model_copy(
+                        update={"foreground_hex": fg_hex}
+                    )
                 else:
-                    matched = match_lucide_icon(patch, ext_bg_rgb)
+                    matched = match_lucide_icon(
+                        patch, ext_bg_rgb, siglip_matcher=disabled_siglip
+                    )
                     if matched is not None:
                         updates["svg_path"] = matched.svg_markup
                         updates["icon_name"] = matched.icon_name
@@ -1101,6 +1829,7 @@ class VisionPipeline:
             image_width=width,
             image_height=height,
             canvas_background_hex=canvas_bg,
+            ui_scale=dpi_scale,
             elements=hierarchy,
             ocr_regions=ocr_regions,
             root_element_ids=root_ids,

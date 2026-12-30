@@ -33,6 +33,7 @@ class LocalPipelineRunner:
         job_id: str,
         image_bytes: bytes,
         image_hash: str,
+        mode: str = "deterministic",
     ) -> None:
         try:
             from pipeline_worker.worker import PipelineWorker
@@ -53,4 +54,5 @@ class LocalPipelineRunner:
             job_id=job_id,
             image_bytes=image_bytes,
             image_hash=image_hash,
+            mode=mode,
         )
