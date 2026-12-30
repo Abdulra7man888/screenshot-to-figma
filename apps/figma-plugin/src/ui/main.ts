@@ -77,7 +77,7 @@ let isBusy = false;
 
 function getModeDisplayLabel(mode: ConversionMode): string {
   return mode === "hybrid"
-    ? "Hybrid (100% + AI)"
+    ? "Hybrid (Math + AI)"
     : "Pure Precision (No AI)";
 }
 
@@ -96,7 +96,7 @@ function updateModeSelectionUI(): void {
   if (convertBtn) {
     convertBtn.textContent =
       selectedMode === "hybrid"
-        ? "Convert (Hybrid 100% + AI)"
+        ? "Convert (Hybrid — Math + AI)"
         : "Convert (Pure Precision)";
   }
 }

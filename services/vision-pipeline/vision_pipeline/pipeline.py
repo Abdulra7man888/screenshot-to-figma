@@ -438,7 +438,7 @@ class VisionPipeline:
         """
         Extract visual & typographic hierarchy from `image_bytes`.
         `mode`:
-          - `"deterministic"`: 100% deterministic sub-pixel geometry + local OCR (zero VLM/AI).
+          - `"deterministic"`: Deterministic sub-pixel geometry + local OCR (zero VLM/AI).
           - `"hybrid"`: Deterministic sub-pixel engine + AI semantic layout planner / SAM2 / SigLIP.
           - `None`: Uses `self.semantic_planner` if configured on `self`.
         """

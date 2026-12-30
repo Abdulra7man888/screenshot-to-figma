@@ -935,7 +935,7 @@ def vectorize_donut_chart(
     bg_rgb: tuple[int, int, int],
 ) -> Optional[str]:
     """
-    Reconstruct a donut/ring chart RGB patch into a clean, 100% native editable
+    Reconstruct a donut/ring chart RGB patch into a clean, native editable
     multi-segment SVG with exact annular arc `<path>` primitives.
     """
     if not is_donut_chart_patch(patch, bg_rgb):
@@ -1244,7 +1244,7 @@ def vectorize_candlestick_chart(
     """
     Reconstruct an OHLC candlestick chart (green/red bodies, 1px centered wicks,
     moving-average line, volume histogram bars, subtle gridlines, and optional
-    dashed current-price line) into clean, 100% native editable SVG markup.
+    dashed current-price line) into clean, native editable SVG markup.
     """
     if patch.ndim != 3 or patch.shape[2] < 3:
         return None

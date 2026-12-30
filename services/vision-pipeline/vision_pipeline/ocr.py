@@ -687,7 +687,7 @@ def _is_high_contrast_text_crop(crop: Image.Image) -> bool:
 
 class RapidOCREngine(OCREngine):
     """
-    100% local CPU OCR engine backed by `rapidocr-onnxruntime` (lazy-imported).
+    Local CPU OCR engine backed by `rapidocr-onnxruntime` (lazy-imported).
     Runs a tuned full-image pass plus an upscaled 2x2 overlapping tiled pass on
     wide/high-res screenshots so small 11px-14px desktop labels are preserved,
     then deduplicates overlapping detections, normalizes dropped whitespace,

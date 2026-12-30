@@ -386,7 +386,7 @@ def propose_deterministic_tile_patches(
     local_nodes: list[dict[str, Any]],
 ) -> list[IRPatch]:
     """
-    100% deterministic, offline mathematical tile-residual patch proposer
+    Deterministic, offline mathematical tile-residual patch proposer
     (zero LLMs, zero network calls).
 
     Inspects pixel residuals between `orig_crop` and `rend_crop` inside
@@ -619,7 +619,7 @@ def propose_hybrid_tile_patches(
     local_nodes: list[dict[str, Any]],
 ) -> list[IRPatch]:
     """
-    Hybrid proposer combining 100% deterministic sub-pixel math patches first,
+    Hybrid proposer combining deterministic sub-pixel math patches first,
     followed by VLM semantic/structural patches for complex edge cases.
     """
     det_patches = propose_deterministic_tile_patches(

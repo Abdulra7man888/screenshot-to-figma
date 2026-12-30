@@ -17,7 +17,7 @@ def compute_image_sha256(image_bytes: bytes) -> str:
 def build_cache_key(image_hash: str, mode: str = "deterministic") -> str:
     """
     Build a mode-scoped cache key so toggling between `deterministic` (No AI)
-    and `hybrid` (100% + AI) never serves stale cached output from the other
+    and `hybrid` (Math + AI) never serves stale cached output from the other
     mode, while preserving raw `image_hash` keys for the default mode.
     """
     norm = str(mode or "deterministic").strip().lower()

@@ -515,7 +515,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--mode",
         choices=("deterministic", "hybrid"),
         default="deterministic",
-        help="Conversion engine mode: 'deterministic' (100%% math, no AI) or 'hybrid' (100%% math + AI boost).",
+        help="Conversion engine mode: 'deterministic' (math only, no AI) or 'hybrid' (math + AI assist, beta).",
     )
     return parser.parse_args(argv)
 
